@@ -8,9 +8,11 @@ import { open, readdir } from 'node:fs/promises';
 import { join, resolve, relative, sep } from 'node:path';
 import { claimedCriteria, parseProof, readProofFileSafe, readRegularFileCapped } from './proof.js';
 import { staleSourceTags, staleTagMessage, type StaleTag } from './taghash.js';
-import type { TestOutcome } from './ledger.js';
-import { bodyWords, criterionKeywords, missingKeywords, stripTags, topWords } from './relevance.js';
+import { EXPECTED_FAILURE, type TestOutcome } from './ledger.js';
+import { bodyWords, criterionKeywords, detectLang, missingKeywords, splitWords, stripTags, topWords } from './relevance.js';
 import { judge, type WeakDetail } from './weak-signals.js';
+import { pytestMarkersAsTags } from './pytest-marker.js';
+import { OTHER_TEST_NAME, analyzeOther, otherLangOf } from './lint-langs.js';
 
 export interface LintOptions {
   /** Project root: where test files are searched and where ".okproof" lives. Default ".". */
@@ -63,8 +65,22 @@ export interface OverclaimFinding {
   max: number;
 }
 
+export interface AnnotatedFinding {
+  file: string;
+  line: number;
+  ids: string[];
+  /** The test's own title, without the tag. */
+  test: string;
+  annotation: Annotation;
+}
+
 export interface LintResult {
   weak: LintFinding[];
+  /**
+   * Tagged tests carrying test.fail()/test.fixme()/test.skip() (conditional or not). JUnit reports an expected failure
+   * as a pass, so such a test cannot prove its criterion from JUnit; read results with the okproof Playwright reporter.
+   */
+  annotated: AnnotatedFinding[];
   /** Tagged tests in which lint found at least one real, non-trivial assertion. */
   asserting: LintFinding[];
   /** Tests claiming more criteria than maxClaims. Advisory unless strictRelevance. */
@@ -100,7 +116,7 @@ const MAX_LIT_CHARS = 2000;
 const MAX_PY_BLOCK_LINES = 2000;
 
 const SKIP_DIRS = new Set(['node_modules', 'dist', '.git']);
-const SOURCE_EXT = new Set(['ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs', 'mts', 'cts', 'py', 'go', 'java', 'kt', 'cs']);
+const SOURCE_EXT = new Set(['ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs', 'mts', 'cts', 'py', 'go', 'java', 'kt', 'cs', 'rb', 'php', 'rs']);
 /** Languages whose tests are methods in classes, with braces for bodies. */
 const CLIKE_EXT = new Set(['java', 'kt', 'cs']);
 /** JavaScript and TypeScript extensions of a file under a `__tests__` folder (Jest treats every file there as a test). */
@@ -311,13 +327,30 @@ interface FoundTest {
   suite?: boolean;
   /** Tags found inside the body of a suite-level tag. */
   inner?: number;
+  /** A Playwright test.fail()/test.fixme()/test.skip() annotation on (or inside) the test. */
+  annotation?: Annotation;
 }
+
+/** Playwright annotations that make a run's "pass" mean something other than "the test passed". */
+export type Annotation = 'fail' | 'fixme' | 'skip';
+const ANNOTATION_CALL = /(?<![\w$.])test\s*\.\s*(fail|fixme|skip)\s*\(/;
+
+/** The first test.fail(/test.fixme(/test.skip( call in blanked test code (conditional or not), if any. */
+export function annotationIn(code: string): Annotation | undefined {
+  const m = ANNOTATION_CALL.exec(code);
+  return m ? (m[1] as Annotation) : undefined;
+}
+
+const withAnnotation = (code: string): { annotation?: Annotation } => {
+  const a = annotationIn(code);
+  return a ? { annotation: a } : {};
+};
 interface FileFindings {
   tests: FoundTest[];
   tags: { id: string; hash?: string; line: number; title: string }[];
 }
 
-const TAG_AT = /\[okproof:([\w-]+\.[a-z0-9-]+)(?:#([0-9a-f]{4}))?\]/y;
+const TAG_AT = /\[okproof:([\w-]+\.[a-z0-9-]+)(?:#([0-9a-f]{8}|[0-9a-f]{4}))?\]/y;
 
 function lineAt(src: string, idx: number, cache: { pos: number; line: number; nl: number }): number {
   // Tags arrive in ascending order; each newline is found once (amortised linear).
@@ -476,13 +509,18 @@ const hasWord = (text: string, word: string): boolean => text.split(/[^A-Za-z0-9
 
 const SUITE_CALLS = ['describe(', 'describe.', 'suite(', 'context('];
 
-/** True when the tag sits in the title of a describe/suite/context call (JS and TS). */
-function suiteCallBefore(src: string, idx: number): boolean {
+/** Calls that start a test nested in another test: node:test `t.test(`, `t.it(`, Playwright `test.step(`. */
+const NESTED_CALLS = ['.test(', '.it(', '.step(', 'test(', 'it('];
+
+/** True when the tag sits in the title of a describe/suite/context call (JS and TS), or of one of `calls`. */
+function suiteCallBefore(src: string, idx: number, calls: string[] = SUITE_CALLS, after = -1): boolean {
   const lineStart = src.lastIndexOf('\n', idx - 1) + 1;
   const prefix = src.slice(Math.max(lineStart, idx - PREFIX_WINDOW), idx);
-  return SUITE_CALLS.some((c) => {
+  return calls.some((c) => {
     const at = prefix.lastIndexOf(c);
-    return at !== -1 && (at === 0 || !isIdentChar(prefix[at - 1]) || prefix[at - 1] === '.');
+    // `after`: the call must start after this offset, so a second tag in the title of the test just seen is not a new call.
+    // A tag earlier in the same call's title means this tag belongs to that call, not to one nested in it.
+    return at !== -1 && idx - prefix.length + at > after && (at === 0 || !isIdentChar(prefix[at - 1]) || prefix[at - 1] === '.') && !prefix.includes('[okproof:', at);
   });
 }
 
@@ -493,6 +531,9 @@ export function analyzeSource(src: string, python: boolean, clike = false): File
   const pyTestAtDef = new Map<number, FoundTest>();
   let lastEnd = -1;
   let lastTest: FoundTest | undefined;
+  let lastTestAt = -1;
+  let subEnd = -1;
+  let sub: FoundTest | undefined;
   let pos = 0;
   while (out.tags.length < MAX_TAGS_PER_FILE) {
     const idx = src.indexOf('[okproof:', pos);
@@ -528,6 +569,23 @@ export function analyzeSource(src: string, python: boolean, clike = false): File
       continue;
     }
 
+    // A subtest (t.test('... [okproof:1.2]')) inside a test is its own test with its own claims, not part of the parent's.
+    if (!python && !clike && idx < subEnd && sub) {
+      if (!sub.ids.includes(id)) sub.ids.push(id);
+      continue;
+    }
+    if (!python && !clike && idx < lastEnd && lastTest && !lastTest.suite && suiteCallBefore(src, idx, NESTED_CALLS, lastTestAt)) {
+      const window = src.slice(Math.max(0, idx - PREFIX_WINDOW), idx);
+      const nlInWindow = window.lastIndexOf('\n');
+      const from = idx - window.length + (nlInWindow === -1 ? 0 : nlInWindow + 1);
+      const scan = scanBraces(src, from, idx);
+      subEnd = scan.end;
+      const own = scan.lits.find((l) => l.includes('[okproof:'));
+      sub = { line, title: lineText(src, idx), ids: [id], ...judge(scan.code), ...withAnnotation(scan.code), name: own === undefined ? '' : stripTags(own), words: bodyWords(scan.code, scan.lits.filter((l) => !l.includes('[okproof:'))) };
+      if (sub.name === '') sub.name = stripTags(sub.title);
+      out.tests.push(sub);
+      continue;
+    }
     if (idx < lastEnd && lastTest) {
       if (!lastTest.ids.includes(id)) lastTest.ids.push(id);
       if (lastTest.suite) lastTest.inner = (lastTest.inner ?? 0) + 1;
@@ -541,6 +599,7 @@ export function analyzeSource(src: string, python: boolean, clike = false): File
       }
       lastEnd = cs.end;
       const display = nameAround(src, idx);
+      lastTestAt = idx;
       lastTest = {
         line,
         title: lineText(src, idx),
@@ -560,11 +619,13 @@ export function analyzeSource(src: string, python: boolean, clike = false): File
     const scan = scanBraces(src, from, idx);
     lastEnd = scan.end;
     const own = scan.lits.find((l) => l.includes('[okproof:'));
+    lastTestAt = idx;
     lastTest = {
       line,
       title: lineText(src, idx),
       ids: [id],
       ...judge(scan.code),
+      ...withAnnotation(scan.code),
       name: own === undefined ? '' : stripTags(own),
       words: bodyWords(scan.code, scan.lits.filter((l) => !l.includes('[okproof:'))),
       ...(suiteCallBefore(src, idx) ? { suite: true } : {}),
@@ -706,7 +767,7 @@ async function walk(base: string, root: string, filter: ((rel: string) => boolea
       } else if (e.isFile()) {
         const rel = relative(root, full).split(sep).join('/');
         const ext = e.name.slice(e.name.lastIndexOf('.') + 1);
-        if (!SOURCE_EXT.has(ext) || !(TEST_NAME.test(rel) || inDunderTests(rel))) continue;
+        if (!SOURCE_EXT.has(ext) || !(TEST_NAME.test(rel) || OTHER_TEST_NAME.test(rel) || inDunderTests(rel))) continue;
         if (filter && !filter(rel)) continue;
         if (files.length >= MAX_FILES) {
           truncated = true;
@@ -778,6 +839,12 @@ export async function discoverTestFiles(root: string, tests?: string): Promise<{
   return { files, notes };
 }
 
+/** The tagged tests and tags of one file's source, read the way lint reads them for its language. */
+export function analyzeFile(path: string, src: string) {
+  const other = otherLangOf(path);
+  return other ? analyzeOther(src, other) : analyzeSource(path.endsWith('.py') ? pytestMarkersAsTags(src) : src, path.endsWith('.py'), CLIKE_EXT.has(path.slice(path.lastIndexOf('.') + 1)));
+}
+
 export async function lintTests(options: LintOptions = {}): Promise<LintResult> {
   const root = resolve(options.dir ?? '.');
   const { files, notes } = await discoverTestFiles(root, options.tests);
@@ -792,6 +859,7 @@ export async function lintTests(options: LintOptions = {}): Promise<LintResult> 
   const unrelated: RelevanceFinding[] = [];
   const dangling: LintFinding[] = [];
   const suiteTagged: LintFinding[] = [];
+  const annotated: AnnotatedFinding[] = [];
   const seenIds = new Set<string>();
   const pending: { file: string; tags: FileFindings['tags'] }[] = [];
   let scanned = 0;
@@ -808,11 +876,13 @@ export async function lintTests(options: LintOptions = {}): Promise<LintResult> 
       continue;
     }
     scanned++;
-    const found = analyzeSource(src, f.endsWith('.py'), CLIKE_EXT.has(f.slice(f.lastIndexOf('.') + 1)));
+    const found = analyzeFile(f, src);
     for (const t of found.tests) {
       if (t.weak) weak.push({ file: rel, line: t.line, ids: t.ids, title: t.title, reason: t.trivial ? 'trivial' : 'none', name: t.name, ...(t.detail ? { detail: t.detail } : {}) });
       else asserting.push({ file: rel, line: t.line, ids: t.ids, title: t.title, name: t.name });
       if (t.suite && !t.inner && options.tagScope !== 'suite') suiteTagged.push({ file: rel, line: t.line, ids: t.ids, title: t.title });
+      const ann = (t as { annotation?: Annotation }).annotation;
+      if (ann) annotated.push({ file: rel, line: t.line, ids: t.ids, test: t.name, annotation: ann });
       if (t.ids.length > maxClaims) overclaims.push({ file: rel, line: t.line, ids: t.ids, test: t.name, max: maxClaims });
       // A test with no assertions is already reported weak; relevance is about the rest.
       if (t.weak && !t.trivial) continue;
@@ -821,7 +891,10 @@ export async function lintTests(options: LintOptions = {}): Promise<LintResult> 
         if (text === undefined) continue;
         const keys = criterionKeywords(text);
         if (keys.length === 0) continue; // nothing to compare: all stopwords
-        if (missingKeywords(keys, t.words).length === keys.length) {
+        // The test title counts too: it often holds the criterion's words while the body only calls helpers.
+        const titleWords = new Set(splitWords(stripTags(t.title), [], 400));
+        const words = titleWords.size === 0 ? t.words : new Set([...t.words, ...titleWords]);
+        if (missingKeywords(keys, words, detectLang(text)).length === keys.length) {
           unrelated.push({ file: rel, line: t.line, id, test: t.name, criterion: text, missing: topWords(keys) });
         }
       }
@@ -852,6 +925,7 @@ export async function lintTests(options: LintOptions = {}): Promise<LintResult> 
     lines.push(`UNRELATED ${u.file}:${u.line}  possibly unrelated: test '${u.test}' claims ${u.id} ('${text}') but never mentions ${u.missing.join(', ')}`);
   }
   for (const o of overclaims) lines.push(`OVERCLAIM ${o.file}:${o.line}  test '${o.test}' claims ${o.ids.length} criteria (${o.ids.join(', ')}); more than ${o.max} in one test is rarely real coverage. Split it, or raise --max-claims`);
+  for (const a of annotated) lines.push(`EXPECTED  ${a.file}:${a.line}  [okproof:${a.ids.join(', ')}] test '${a.test}' is marked test.${a.annotation}(): a JUnit "pass" may be an expected failure, so it proves nothing there. Remove the annotation or read results with the okproof Playwright reporter`);
   for (const g of suiteTagged) lines.push(`SUITE-TAG ${g.file}:${g.line}  [okproof:${g.ids.join(', ')}] is on a describe/suite/class and no test inside it carries a tag. Runners report test titles, so this claims nothing: tag each test, or use --tag-scope suite if your runner reports suite names`);
   for (const d of dangling) lines.push(`DANGLING  ${d.file}:${d.line}  [okproof:${d.ids[0]}] no such criterion in any proof file`);
   for (const s of staleTags) lines.push(`STALE-TAG ${s.file}:${s.line}  ${staleTagMessage(s.id, `[okproof:${s.id}#${s.had}]`, s.had, s.now)}`);
@@ -862,7 +936,7 @@ export async function lintTests(options: LintOptions = {}): Promise<LintResult> 
   lines.push(
     `okproof lint: ${scanned} test file${scanned === 1 ? '' : 's'} scanned, ${weak.length} weak, ${unrelated.length} possibly unrelated${strictRelevance ? '' : ' (advisory)'}, ${overclaims.length} over-claiming${strictRelevance ? '' : ' (advisory)'}, ${dangling.length} dangling tag${dangling.length === 1 ? '' : 's'}, ${untested.length} untested criteri${untested.length === 1 ? 'on' : 'a'}`,
   );
-  return { weak, asserting, overclaims, unrelated, dangling, suiteTagged, untested, staleTags, filesScanned: scanned, notes, lines, ok };
+  return { weak, annotated, asserting, overclaims, unrelated, dangling, suiteTagged, untested, staleTags, filesScanned: scanned, notes, lines, ok };
 }
 
 // ---------------------------------------------------------------------------
@@ -939,7 +1013,7 @@ export function applyLintToOutcomes(
       // that is evidence enough not to punish runners (node:test, vitest, jest) that report no counts.
       if (o.assertions === undefined && strongHit) {
         upgraded.push(o.title);
-        return { ...o, assertions: 1 };
+        return { ...o, assertions: 1, assertionsFrom: 'lint' as const };
       }
       return o;
     }
@@ -982,13 +1056,22 @@ export async function lintOutcomes(outcomes: TestOutcome[], options: LintOutcome
   // Remember which criteria lint thinks a test is unrelated to: such a test cannot reach evidence level E2 for them.
   const marked = applied.outcomes.map((o) => {
     const ids = claimedCriteria(o.title);
-    const title = norm(o.title);
     const to = ids.filter((id) => lint.unrelated.some((u) => u.id === id && sameFile(u.file, o.file) && matchTestName(u.test, o.title) !== undefined));
     return to.length > 0 ? { ...o, unrelatedTo: to } : o;
   });
-  applied.outcomes = marked;
+  // A test.fail()/fixme()/skip() test's "pass" in JUnit may be an expected failure: withhold it, never credit it.
+  const withheld: string[] = [];
+  applied.outcomes = marked.map((o) => {
+    if (o.status !== 'passed' && o.status !== 'flaky') return o;
+    const ids = claimedCriteria(o.title);
+    const a = lint.annotated.find((f) => f.ids.some((id) => ids.includes(id)) && sameFile(f.file, o.file) && matchTestName(f.test, o.title) !== undefined);
+    if (!a) return o;
+    withheld.push(o.title);
+    return { ...o, status: EXPECTED_FAILURE, evidence: `marked test.${a.annotation}() in ${a.file}:${a.line}; a JUnit pass cannot tell an expected failure from a real pass` };
+  });
   const lines: string[] = [];
   for (const m of applied.marked) lines.push(`okproof lint: marked weak (no real assertion): ${m}`);
+  for (const m of withheld) lines.push(`okproof lint: withheld (test.fail/fixme/skip annotation; use the okproof Playwright reporter for the real result): ${m}`);
   for (const m of applied.upgraded) lines.push(`okproof lint: real assertion found (runner reported no count): ${m}`);
   for (const o of lint.overclaims) lines.push(`okproof lint: over-claiming: test '${o.test}' claims ${o.ids.length} criteria (${o.ids.join(', ')}), more than ${o.max}`);
   for (const u of lint.unrelated) lines.push(`okproof lint: possibly unrelated: test '${u.test}' claims ${u.id} but never mentions ${u.missing.join(', ')}`);

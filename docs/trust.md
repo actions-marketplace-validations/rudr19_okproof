@@ -55,6 +55,23 @@ invites forgery. Keep proof files in git and ledgers out:
 .okproof/verify-*.json
 ```
 
+## Policy switches that turn a warning into a failure
+
+These are off by default, so an existing setup does not change. Each is a flag and an environment variable.
+
+| Flag | Variable | Effect |
+| --- | --- | --- |
+| `--require-base` | `OKPROOF_REQUIRE_BASE=1` | A gate run with proof files but no `--base` fails. Without a base, a criterion edited after its tests were written (and a changed test) goes unnoticed. `okproof doctor` warns about a workflow that runs the gate without `--base`. |
+| `--refuse-committed-ledgers` | `OKPROOF_REFUSE_COMMITTED_LEDGERS=1` | A gate run without `--results` fails. The committed ledgers are always reported as UNTRUSTED. |
+| `--require-new-tests-for-new-claims` | `OKPROOF_REQUIRE_NEW_TESTS_FOR_NEW_CLAIMS=1` | Needs `--base`. A test that existed at the base without a criterion's tag and changed only by gaining it fails: a new claim needs a new or changed test. Without the switch the same tests are listed as notes (see "Tags moved onto older tests" below). |
+| `--tests-list <file>` | `OKPROOF_TESTS_LIST=<file>` | A tagged result whose title is not in the suite's real test list fails (see "Phantom results" below). |
+| `--exclude-lint-upgraded` | `OKPROOF_EXCLUDE_LINT_UPGRADED=1` | An assertion count that only lint supplied (the runner gave none) does not lift E1 to E2. The ledger records those tests as `lint-upgraded` either way. |
+| `--override-requires-code-owner` | `OKPROOF_OVERRIDE_REQUIRES_CODE_OWNER=1` (Action input `override-requires-code-owner`) | The override labels (`okproof-criteria-change`, `okproof-test-change`) stand only when the person who added the label is a code owner, read from CODEOWNERS at the base commit. A team owner needs a token that can read team membership. When okproof cannot tell who added the label, the override is refused. |
+
+A committed ledger entry at E3 is credited with E2 unless a valid verify, diff or revert file backs it in this run (it must carry the proof file's `criteriaHash`, and in GitHub Actions this job's run stamp). A committed ledger is never credited with E4.
+
+`okproof attestation verify` pins the signer workflow and the source ref the ledger records (`run.workflow`, `run.ref`) by default; `--no-pin` turns that off, and `--signer-workflow` / `--source-ref` set them by hand.
+
 ## Refutations in CI
 
 Commit `.okproof/repro/*.json` (they are model-free and reviewable) and keep
@@ -150,10 +167,10 @@ storage-state file out of git.
 `okproof verify` drives a real Chrome and, on the model path, a model API. Read this before pointing it at anything
 that matters.
 
-- **The DevTools endpoint is unauthenticated.** Chrome is started with `--remote-debugging-port=0`: a random localhost TCP
-  port that any other local user or process on the machine can connect to while the run lasts. There is no token, and
-  okproof does not pass `--remote-allow-origins`. Do not run `verify` on a shared machine with sessions you cannot lose.
-  (Switching to `--remote-debugging-pipe` is not done yet.)
+- **The DevTools connection is a pipe.** Chrome is started with `--remote-debugging-pipe`: the protocol runs over two inherited
+  pipes, and no TCP port is opened, so no other process on the machine can attach. If the pipe transport cannot start the
+  browser, the launch is retried once with `--remote-debugging-port=0` (a random loopback port with no token, reachable by
+  any local process while the run lasts); `Browser.launch({ transport: 'port' })` forces it.
 - **The model sees the page.** On the model path, accessibility snapshots and screenshots are sent to the model API. If
   you pass `--header`, `--storage-state` or `--login`, those pages can be from an authenticated session and
   can contain personal or confidential data. `--probes-only` and `--replay-only` send nothing to a model.
@@ -165,9 +182,53 @@ that matters.
   and scripts from other hosts still load.
 - **Do not run `verify` against untrusted pages with real credentials.** Use a disposable environment and test accounts.
 
+## Threat-model notes
+
+- **Split trust.** The single-job workflow runs the pull request's own code (`npm ci`, the test command, `diff` and `revert-check`) in the same job that later runs the gate and may hold write permissions. Code from the pull request can therefore tamper with what the gate reads. For repositories that accept pull requests from people you do not trust, use `okproof init --workflow --split`: the untrusted job runs the tests with read-only permissions and uploads results, and a separate `workflow_run` job with the base branch's workflow file runs the gate. Test commands started by `diff`, `revert-check`, `mutate` and `verify-findings` run with secret-looking environment variables removed (set `OKPROOF_INHERIT_ENV=1` to keep them for a worktree command).
+- **Prompt injection is lowered, not solved.** Criterion text and page content reach the verifier model inside delimited data blocks, which a determined page can still try to argue with. What protects the result is that violations must reproduce on a model-free replay and that `held` needs a passed assertion.
+- **`held` is not proof.** It means the model concluded the criterion holds and at least one assertion passed. It is not replayed in CI. Treat it as E3 evidence at most, never as a substitute for a test.
+- **What `verify` sends to the model.** On the model path: the criterion text, accessibility snapshots, and screenshots of the pages visited, including pages behind any `--header`, `--storage-state` or `--login` session. Nothing is sent by `--probes-only` or `--replay-only`.
+- **Browser and launcher.** Chrome's DevTools port is an unauthenticated loopback port for the length of a run, and Chrome runs with `--no-sandbox` when started as root. Package launchers (`npx --yes okproof@<version>` in the PyPI and crates wrappers and the Stop hook) trust npm's registry; pin a version and verify provenance with `npm audit signatures` where that matters.
+- **Alignment with the evidence files.** This page and the `verify-<n>.json`, `diff-<n>.json` and `revert-<n>.json` files describe the same rules: those files count only when they carry the proof file's `criteriaHash` and, in GitHub Actions, a `produced` stamp from the reading job's run. A file committed to a branch supplies no evidence.
+
 ## Optional peer dependency
 
 `@anthropic-ai/sdk` is an optional peer dependency, needed only by
 `okproof verify` when it calls the Claude API. It is pinned to
 `>=1.0.0 <2.0.0` (the current major is 1.x), so a future breaking major is not
 picked up silently. Everything else in okproof has zero runtime dependencies.
+
+## Tags moved onto older tests
+
+A tag can be added to a test that was already green before the pull request, so the test "proves" a criterion it was
+never written for. With `--base`, `okproof gate` notes every test in a changed test file that existed at the base and
+gained a criterion tag, per criterion id, for example:
+
+```
+okproof: tests/pay.test.js:4 test 'refund works' existed at the base and gained [okproof:7.refund] with no other change; check it was written to prove that criterion
+```
+
+`okproof review --base <ref>` lists the same tests under "Existing tests that gained a criterion tag" (and as
+`retagged` in `--json`), so they appear in the reviewer table of the PR comment. The gate result does not change unless
+`--require-new-tests-for-new-claims` (or `OKPROOF_REQUIRE_NEW_TESTS_FOR_NEW_CLAIMS=1`) is set; then a test whose code is
+the same as at the base apart from its tags fails. Limits: a test is matched by its title (or function name) in the same
+file, so a test moved to another file in the same pull request counts as new; the "only the tag changed" comparison is
+made for JavaScript and TypeScript, and in other languages a test that existed at the base counts as unchanged. Adding a
+tag to a test is not reported as a removed test by the tamper check.
+
+## Phantom results
+
+A results file is data, and a pull request can write one that names a passing test that does not exist. Give the gate
+the list of tests the suite really has, produced in the same job, and any tagged result not in it fails:
+
+```yaml
+- run: npx playwright test --list > okproof-tests.txt
+- run: npx playwright test --reporter=junit > results.xml
+- run: npx okproof gate --results results.xml --tests-list okproof-tests.txt
+```
+
+okproof reads the `--list` output (`[project] › file:line:col › describe › title`), `--reporter=list` lines, and a plain
+file with one title per line; it runs nothing and makes no network call. A result matches when its whole title path or
+its last part is listed, tags included, so a tag the reporter adds from an annotation (it is not in the `--list`
+output) does not match: put the tag in the title when you use `--tests-list`. With `--tests-list` and no `--results`,
+or a list that is missing or names no test, the gate stops with exit 2.
