@@ -1,13 +1,18 @@
 // `okproof gate`: the command behind the merge gate. It gates each proof folder on
 // its own ledgers (never mixing two folders' ledgers), prints one result, and can
 // publish the same result as a GitHub check run.
+import { buildSarif } from './sarif.js';
+import { positionalIdWarnings } from './stable-ids.js';
+import { errorMessage } from './errors.js';
 import { readdir } from 'node:fs/promises';
+import { safeWriteFile } from './safe-write.js';
 import { join, relative, resolve } from 'node:path';
 import { buildCheckOutput, proofLocations, publishCheck, repoPath, type CheckGroup } from './checks.js';
 import { runUrl, type RunEnv } from './comment.js';
 import { danglingTags, danglingWarnings, knownCriterionIds } from './dangling.js';
 import type { EvidenceLevel } from './evidence.js';
 import { evaluateGate, readReplays, type ReplayResults } from './gate.js';
+import { holdoutProblemsFor } from './holdout.js';
 import { parseLedgerText, type Ledger } from './ledger.js';
 import { loadResults, type LoadedResults } from './results-merge.js';
 import type { TagScope } from './tag-scope.js';
@@ -16,6 +21,14 @@ import { ledgersFromResults, parseGateArgs, proofNameProblems, requiredIssueProb
 import { parseProof, readJsonFileSafe, readProofFileSafe } from './proof.js';
 import { proofDirRelative, resolveCriteriaBaseInfo } from './criteria-diff.js';
 import { repoRoot } from './worktree.js';
+import { checkOverride, githubDeps, overridePolicyOn } from './override-check.js';
+import { pullRequestNumber } from './github.js';
+import { CRITERIA_OVERRIDE_LABEL } from './criteria-diff.js';
+import { TEST_CHANGE_OVERRIDE_LABEL } from './tamper.js';
+import { committedLedgerProblem, gatePolicy, requireBaseProblem } from './gate-policy.js';
+import { requireNewTestsOn, retaggedLines, retaggedProblems, retaggedTests } from './retagged.js';
+import { phantomProblems, phantomResults, readTestsList, type TestsList } from './tests-list.js';
+import { wideClaimLines, wideClaims, WIDE_CLAIM_NOTE_ABOVE } from './wide-claims.js';
 
 export const GATE_JSON_VERSION = 1;
 
@@ -94,7 +107,7 @@ export async function runGate(list: string[], opts: RunGateOptions): Promise<num
   try {
     a = parseGateArgs(list);
   } catch (e) {
-    console.error((e as Error).message);
+    console.error(errorMessage(e));
     return 2;
   }
   const json = opts.json === true || a.json;
@@ -109,6 +122,8 @@ export async function runGate(list: string[], opts: RunGateOptions): Promise<num
     return 2;
   }
   const allowQuarantined = opts.allowQuarantined === true || a.allowQuarantined;
+  const acceptManual = a.acceptManual || process.env.OKPROOF_ACCEPT_MANUAL === '1';
+  const requireRedFirst = a.requireRedFirst || process.env.OKPROOF_REQUIRE_RED_FIRST === '1';
   const multi = a.dirs.length > 1;
   const warnings: string[] = [];
   const dupes = multi ? await duplicateIssues(a.dirs) : [];
@@ -118,7 +133,22 @@ export async function runGate(list: string[], opts: RunGateOptions): Promise<num
     try {
       loaded = await loadResults(a.results, { format: opts.format });
     } catch (e) {
-      console.error(`Could not read test results from ${a.results.join(', ')}: ${(e as Error).message}`);
+      console.error(`Could not read test results from ${a.results.join(', ')}: ${errorMessage(e)}`);
+      return 2;
+    }
+  }
+
+  const testsListFile = a.testsList ?? (process.env.OKPROOF_TESTS_LIST || undefined);
+  let testsList: TestsList | undefined;
+  if (testsListFile !== undefined) {
+    if (!loaded) {
+      console.error(`--tests-list needs --results: it checks the tagged results against the suite's real test list.`);
+      return 2;
+    }
+    try {
+      testsList = await readTestsList(testsListFile);
+    } catch (e) {
+      console.error(errorMessage(e));
       return 2;
     }
   }
@@ -128,7 +158,7 @@ export async function runGate(list: string[], opts: RunGateOptions): Promise<num
     try {
       replays = await readReplays(a.replays);
     } catch (e) {
-      console.error((e as Error).message);
+      console.error(errorMessage(e));
       return 2;
     }
   }
@@ -142,12 +172,31 @@ export async function runGate(list: string[], opts: RunGateOptions): Promise<num
       criteriaBase = info.sha;
       if (info.note) console.error(`okproof: ${info.note}`);
     } catch (e) {
-      console.error(`--base: ${(e as Error).message}`);
+      console.error(`--base: ${errorMessage(e)}`);
       return 2;
     }
   }
 
+  const policy = gatePolicy(a);
+  let allowCriteriaChange = a.allowCriteriaChange;
+  let allowTestChange = a.allowTestChange;
+  // An override label stands only when a code owner added it (policy), checked against CODEOWNERS at the base commit.
+  if ((allowCriteriaChange || allowTestChange) && criteriaRoot && criteriaBase && overridePolicyOn(a.overrideRequiresOwner) && process.env.GITHUB_ACTIONS === 'true') {
+    const pull = await pullRequestNumber(process.env);
+    const repo = process.env.GITHUB_REPOSITORY;
+    const deps = githubDeps(criteriaRoot, criteriaBase);
+    for (const [on, label] of [[allowCriteriaChange, CRITERIA_OVERRIDE_LABEL], [allowTestChange, TEST_CHANGE_OVERRIDE_LABEL]] as const) {
+      if (!on) continue;
+      const v = repo && pull ? await checkOverride(deps, { label, repo, pull }) : { allowed: false, reason: `okproof could not tell which pull request the "${label}" label is on, so the override is refused.` };
+      console.error(`okproof: ${v.reason}`);
+      if (!v.allowed) {
+        if (label === CRITERIA_OVERRIDE_LABEL) allowCriteriaChange = false;
+        else allowTestChange = false;
+      }
+    }
+  }
   const results: DirResult[] = [];
+  const strictIds = a.strictIds === true || ['1', 'true'].includes(process.env.OKPROOF_STRICT_IDS ?? '');
   const groups: CheckGroup[] = [];
   const extraProblems: string[] = [...dupes];
   let preparedOutcomes: import('./ledger.js').TestOutcome[] | undefined;
@@ -161,9 +210,12 @@ export async function runGate(list: string[], opts: RunGateOptions): Promise<num
           strictAssertions: opts.strictAssertions,
           lint: opts.lint,
           minLevel: opts.minLevel,
+          requireRedFirst,
+          acceptManual,
           proofMatchesBase: opts.proofMatchesBase,
           tagScope: opts.tagScope,
           allowQuarantined,
+          excludeLintUpgraded: a.excludeLintUpgraded,
           loaded,
           report: say,
           onLint: (l) => {
@@ -176,16 +228,25 @@ export async function runGate(list: string[], opts: RunGateOptions): Promise<num
           },
         });
       } catch (e) {
-        console.error(`Could not read test results from ${a.results.join(', ')}: ${(e as Error).message}`);
+        console.error(`Could not read test results from ${a.results.join(', ')}: ${errorMessage(e)}`);
         return 2;
       }
     }
-    const result = await evaluateGate(dir, { allowEmpty: a.allowEmpty, requireVerify: a.requireVerify, ledgers, allowPreexisting: a.allowPreexisting, allowUncovered: a.allowUncovered, allowSurvivors: a.allowSurvivors, minLevel: opts.minLevel, replays, requireReplays: a.requireReplays, ...(criteriaRoot && criteriaBase && !a.skipCriteriaCheck ? { criteria: { root: criteriaRoot, dirRel: proofDirRelative(criteriaRoot, dir), baseSha: criteriaBase, allow: a.allowCriteriaChange } } : {}), ...(criteriaRoot && criteriaBase && !a.skipTamperCheck && dir === a.dirs[0] ? { tamper: { root: criteriaRoot, baseSha: criteriaBase, allow: a.allowTestChange } } : {}) });
+    const result = await evaluateGate(dir, { allowEmpty: a.allowEmpty, requireVerify: a.requireVerify, ledgers, allowPreexisting: a.allowPreexisting, allowUncovered: a.allowUncovered, allowSurvivors: a.allowSurvivors, requireRedFirst, acceptManual, minLevel: opts.minLevel, replays, requireReplays: a.requireReplays, ...(criteriaRoot && criteriaBase && !a.skipCriteriaCheck ? { criteria: { root: criteriaRoot, dirRel: proofDirRelative(criteriaRoot, dir), baseSha: criteriaBase, allow: allowCriteriaChange } } : {}), ...(criteriaRoot && criteriaBase && !a.skipTamperCheck && dir === a.dirs[0] ? { tamper: { root: criteriaRoot, baseSha: criteriaBase, allow: allowTestChange } } : {}) });
+    if (criteriaRoot && criteriaBase) {
+      const positional = await positionalIdWarnings(criteriaRoot, proofDirRelative(criteriaRoot, dir), criteriaBase, dir);
+      if (strictIds) extraProblems.push(...positional);
+      else warnings.push(...positional.map((w) => `warning: ${w}`));
+    }
     const names = await proofNameProblems(dir);
     results.push({ dir, ok: result.ok && names.length === 0, problems: [...result.problems, ...names], notes: result.notes, ...(ledgers ? { ledgers } : {}) });
     group.ledgers = ledgers ?? (await committedLedgers(dir));
     groups.push(group);
-    if (!loaded) warnings.push(...(await unboundLedgerWarnings(dir)));
+    if (!loaded) {
+      warnings.push(...(await unboundLedgerWarnings(dir)));
+      if (policy.refuseCommittedLedgers) extraProblems.push(committedLedgerProblem(dir));
+    }
+    if (policy.requireBase && a.base === undefined && !a.skipCriteriaCheck && (await presentIssues([dir])).size > 0) extraProblems.push(requireBaseProblem(dir));
   }
   // A required issue is satisfied by a proof file in any of the folders.
   if (a.requireIssues.length > 0) {
@@ -193,17 +254,35 @@ export async function runGate(list: string[], opts: RunGateOptions): Promise<num
     extraProblems.push(...(await requiredIssueProblems(a.dirs[0]!, a.requireIssues.filter((n) => !present.has(n)))));
   }
 
+  // Holdout criteria (docs/holdout-criteria.md): a no-op unless <dir>/holdout.lock.json exists or OKPROOF_HOLDOUT_FILE is set.
+  extraProblems.push(...(await holdoutProblemsFor(a.dirs[0]!, loaded ? (preparedOutcomes ?? loaded.outcomes) : undefined)));
+
   if (loaded) {
     const outcomes = preparedOutcomes ?? applyTagScope(loaded.outcomes, opts.tagScope ?? 'test');
     warnings.push(...danglingWarnings(danglingTags(outcomes, await knownCriterionIds(a.dirs))));
+    // Phantom results: a tagged result naming a test the suite does not have.
+    if (testsList && testsListFile !== undefined) extraProblems.push(...phantomProblems(phantomResults(loaded.outcomes, testsList), testsListFile));
   }
+
+  // Tags moved onto tests that already existed at the base: always listed, a failure under the policy.
+  const extraNotes: string[] = [];
+  if (criteriaRoot && criteriaBase) {
+    const re = retaggedTests(criteriaRoot, criteriaBase);
+    extraNotes.push(...retaggedLines(re.found), ...re.notes.map((n) => `okproof: ${n}`));
+    if (requireNewTestsOn(a.requireNewTestsForNewClaims)) extraProblems.push(...retaggedProblems(re.found));
+  } else if (requireNewTestsOn(a.requireNewTestsForNewClaims)) {
+    extraProblems.push('--require-new-tests-for-new-claims needs --base: a retagged test is found by comparing the test files with the base branch.');
+  }
+  // One test claiming many criteria: always shown; it fails only under --max-claims (lint --strict-relevance).
+  const wide = wideClaims(groups.flatMap((g) => g.ledgers));
+  if (wide.length > 0) extraNotes.push(`okproof: tests claiming more than ${WIDE_CLAIM_NOTE_ABOVE} criteria (check each claim is real, or set --max-claims):`, ...wideClaimLines(wide).map((l) => `  ${l}`));
 
   const problems = [...results.flatMap((r) => (multi ? r.problems.map((p) => `[${r.dir}] ${p}`) : r.problems)), ...extraProblems];
   const ok = results.every((r) => r.ok) && extraProblems.length === 0;
-  const notes = results.flatMap((r) => (multi ? r.notes.map((n) => `[${r.dir}] ${n}`) : r.notes));
+  const notes = [...results.flatMap((r) => (multi ? r.notes.map((n) => `[${r.dir}] ${n}`) : r.notes)), ...extraNotes];
 
   let checkLine: string | undefined;
-  if (opts.checks === true) {
+  if (opts.checks === true || a.sarif !== undefined) {
     const cwd = process.cwd();
     for (const g of groups) {
       g.proofLines = new Map();
@@ -211,6 +290,15 @@ export async function runGate(list: string[], opts: RunGateOptions): Promise<num
       // Lint paths are relative to the working directory already; anything that is not a repository path is dropped when annotating.
       for (const at of g.locations?.values() ?? []) at.file = repoPath(relative(cwd, resolve(cwd, at.file))) ?? at.file;
     }
+    if (a.sarif !== undefined) {
+      try {
+        await safeWriteFile(a.sarif, JSON.stringify(buildSarif(groups), null, 2) + '\n');
+      } catch (e) {
+        console.error(`--sarif: could not write ${a.sarif}: ${(e as Error).message}`);
+      }
+    }
+  }
+  if (opts.checks === true) {
     const url = runUrl(process.env as RunEnv);
     const out = buildCheckOutput(groups, { ok, problems }, { runUrl: url });
     const r = await publishCheck(out, undefined, undefined, url);
