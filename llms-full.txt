@@ -1440,6 +1440,7 @@ Every `OKPROOF_*` variable okproof reads. Flags win over variables. Unless a row
 | `OKPROOF_HOLDOUT_FILE` | CLI | Path of the hidden holdout criteria file, read only at gate time (docs/holdout-criteria.md). |
 | `OKPROOF_BASE_URL` | generated tests | Base URL the tests written by `okproof harden` use; the recorded origin is the default (docs/harden.md). |
 | `OKPROOF_ACCEPT_MANUAL` | CLI, MCP | `1`: manual tester records (`.okproof/manual-<issue>.json`) count for criteria with no tagged test; the same as `gate --accept-manual` (docs/manual-evidence.md). |
+| `OKPROOF_MANUAL_WARN_DAYS` | CLI | Advisory look-ahead for manual evidence expiry, in whole UTC days from 0 (today only) to 3650. The default is 14; invalid values use the default. Applies to `manual check` and gates that accept manual evidence. Does not change evidence or gate verdicts. |
 | `OKPROOF_CHECKS` | CLI, Action | `1`: publish the result as a check run (needs `checks: write`). |
 | `OKPROOF_TAG_SCOPE` | CLI, Action | Where a test tag may be claimed from (see `--tag-scope`). |
 | `OKPROOF_REQUIRE_ISSUES` | CLI, MCP, Action | Comma-separated issue numbers the proof folder must cover (the pull request's linked issues). |
@@ -2197,9 +2198,21 @@ npx okproof gate --results junit.xml --accept-manual
   test again and re-record.
 - `build` is the commit tested. When the commit under test is known (`--expect-commit`, `OKPROOF_EXPECT_COMMIT`, which
   the Action sets) a record for another commit is ignored.
-- `expires` (optional) ends the record's life. After that day it is ignored.
+- `expires` (optional) is the last UTC calendar day on which the record can count. After that day it is ignored.
 - The tester is an id or an email (letters, digits, `. _ @ + -`).
 - The latest record for a criterion counts; on the same day a `fail` beats a `pass`.
+
+## Renewal reminders
+
+`okproof manual check` lists the expiry date of each selected record or says it has no expiry.
+Expired records are still reported as ignored. A selected record expiring within 14 UTC calendar
+days gets an advisory note naming its criterion and exact expiry date. When manual evidence is
+accepted, the gate prints the same notes and includes them in its existing JSON `notes`.
+
+Set `OKPROOF_MANUAL_WARN_DAYS` to a whole number from 0 to 3650 to change the look-ahead
+window (0 limits reminders to records expiring today). Invalid values use the default.
+A reminder never changes an evidence level, verdict or exit status; renew by testing again and
+recording the new result before the old record expires.
 
 ## Signatures
 
