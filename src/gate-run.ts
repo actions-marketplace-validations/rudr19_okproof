@@ -127,6 +127,15 @@ export async function runGate(list: string[], opts: RunGateOptions): Promise<num
   const requireRedFirst = a.requireRedFirst || process.env.OKPROOF_REQUIRE_RED_FIRST === '1';
   const multi = a.dirs.length > 1;
   const warnings: string[] = [];
+  const incompleteWarnings = new Set<string>();
+  const reportIncomplete = (line: string): void => {
+    // One run can be shared by several proof folders. Preserve its existing warning once
+    // in the human stream, and expose that same warning in the existing JSON field.
+    if (incompleteWarnings.has(line)) return;
+    incompleteWarnings.add(line);
+    say(line);
+    if (json) warnings.push(line);
+  };
   const dupes = multi ? await duplicateIssues(a.dirs) : [];
 
   let loaded: LoadedResults | undefined;
@@ -233,6 +242,7 @@ export async function runGate(list: string[], opts: RunGateOptions): Promise<num
           excludeLintUpgraded: a.excludeLintUpgraded,
           loaded,
           report: say,
+          reportIncomplete,
           onLint: (l) => {
             group.locations = new Map();
             for (const f of [...l.weak, ...l.asserting]) for (const id of f.ids) if (!group.locations.has(id)) group.locations.set(id, { file: f.file, line: f.line });
@@ -316,7 +326,7 @@ export async function runGate(list: string[], opts: RunGateOptions): Promise<num
   }
   if (opts.checks === true) {
     const url = runUrl(process.env as RunEnv);
-    const out = buildCheckOutput(groups, { ok, problems }, { runUrl: url });
+    const out = buildCheckOutput(groups, { ok, problems }, { runUrl: url, advisories: [...incompleteWarnings] });
     const r = await publishCheck(out, undefined, undefined, url);
     checkLine = r.status === 'skipped' ? (r.reason === 'not running in GitHub Actions' ? undefined : `okproof: no check run (${r.reason}); the ledger is in the job summary.`) : `okproof: check run ${r.status} (${r.annotations ?? 0} annotation${r.annotations === 1 ? '' : 's'})`;
   }

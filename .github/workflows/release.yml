@@ -14,8 +14,14 @@ permissions:
 
 jobs:
   publish:
+    # toJSON preserves the type: missing, null, number and string false do not equal JSON false.
+    if: ${{ github.event_name == 'release' && github.event.action == 'published' && toJSON(github.event.release.prerelease) == 'false' }}
     runs-on: ubuntu-latest
     environment: npm
+    outputs:
+      tarball: ${{ steps.package.outputs.tarball }}
+      sha256: ${{ steps.package.outputs.sha256 }}
+      assets_name: ${{ steps.package.outputs.assets_name }}
     permissions:
       contents: read
       id-token: write
@@ -26,12 +32,15 @@ jobs:
           persist-credentials: false
           # The whole history, so the job can check that the released commit is on main.
           fetch-depth: 0
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           # Node 24 bundles an npm with trusted publishing (11.5.1 or newer), so no npm is installed from the registry
           # inside this job, which holds the publish identity.
           node-version: 24
           registry-url: https://registry.npmjs.org
+      # Recheck the actual payload, without interpolating event values into the shell.
+      - name: Confirm stable release event
+        run: node -e 'const event = JSON.parse(require("node:fs").readFileSync(process.env.GITHUB_EVENT_PATH, "utf8")); if (event.action !== "published" || event.release?.prerelease !== false) { console.error("Refusing to publish a non-stable or unknown release event"); process.exitCode = 1; }'
       # The header says "a v* tag on main"; this step makes it true no matter how the npm environment is configured.
       # Nothing below (tests, build, the publish token) runs for a release that fails it.
       - name: Release is a vX.Y.Z tag on main
@@ -40,7 +49,7 @@ jobs:
             refs/tags/v[0-9]*.[0-9]*.[0-9]*) ;;
             *) echo "::error::Releases are published from a vX.Y.Z tag; this one is $GITHUB_REF"; exit 1 ;;
           esac
-          printf '%s' "$GITHUB_REF_NAME" | grep -Eq '^v[0-9]+[.][0-9]+[.][0-9]+$' || { echo "::error::Tag $GITHUB_REF_NAME is not of the form vX.Y.Z"; exit 1; }
+          printf '%s' "$GITHUB_REF_NAME" | grep -Eq '^v(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)$' || { echo "::error::Tag $GITHUB_REF_NAME is not of the form vX.Y.Z"; exit 1; }
           git fetch --no-tags origin main
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "::error::Commit $GITHUB_SHA is not on main, so it is not published"; exit 1; }
       - name: Tag matches package version
@@ -69,49 +78,70 @@ jobs:
         run: node scripts/test.mjs
       # Pack the stamped build and exercise it in fresh consumer projects
       # (the same matrix CI runs, plus the stamped-commit checks), before attesting or publishing.
-      - name: Smoke-test the stamped build
+      - name: Smoke-test and retain the stamped archive
+        id: package
         env:
           RELEASE_SHA: ${{ github.sha }}
-        run: node scripts/pack-smoke.mjs --runner-matrix
-      - run: npm pack --ignore-scripts
-      # The bill of materials of what users install (SPDX JSON, no new dependency: it is `npm sbom`). It fails the release
-      # if it lists anything besides okproof, which would mean a runtime dependency was added (docs/sbom-and-licences.md).
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          tarball="./okproof-$version.tgz"
+          node scripts/pack-smoke.mjs --runner-matrix --retain-tarball "$tarball"
+          digest="$(sha256sum "$tarball" | cut -d ' ' -f 1)"
+          printf 'tarball=%s\nsha256=%s\nassets_name=%s\n' "$tarball" "$digest" "release-assets-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+      # Generate the bill of materials for the tested archive, binding its digest.
       - name: Generate the SBOM
-        run: node scripts/make-sbom.mjs --check
+        env:
+          TARBALL: ${{ steps.package.outputs.tarball }}
+          DIGEST: ${{ steps.package.outputs.sha256 }}
+        run: |
+          printf '%s  %s\n' "$DIGEST" "$TARBALL" | sha256sum --check --strict
+          node scripts/make-sbom.mjs --check --tarball "$TARBALL" --sha256 "$DIGEST"
+      - name: Verify the archive before attestation
+        env:
+          TARBALL: ${{ steps.package.outputs.tarball }}
+          DIGEST: ${{ steps.package.outputs.sha256 }}
+        run: printf '%s  %s\n' "$DIGEST" "$TARBALL" | sha256sum --check --strict
       - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         id: attest
         with:
-          subject-path: okproof-*.tgz
+          subject-path: ${{ steps.package.outputs.tarball }}
       # npm trusted publishing (OIDC) needs npm 11.5.1 or newer; fail clearly if the bundled npm is older.
       - name: npm supports trusted publishing
         run: |
           npm --version
           node -e "const [a,b,c]=process.argv[1].split('.').map(Number); process.exit(a>11||(a===11&&(b>5||(b===5&&c>=1)))?0:1)" "$(npm --version)" || { echo "::error::npm $(npm --version) is older than 11.5.1, which trusted publishing needs"; exit 1; }
+      # Retain the exact tested archive and verification assets before the irreversible npm publish.
+      # Only the downstream release-assets job may write to the GitHub release.
+      - name: Collect release assets
+        env:
+          BUNDLE_PATH: ${{ steps.attest.outputs.bundle-path }}
+          TARBALL: ${{ steps.package.outputs.tarball }}
+          DIGEST: ${{ steps.package.outputs.sha256 }}
+        run: |
+          printf '%s  %s\n' "$DIGEST" "$TARBALL" | sha256sum --check --strict
+          version="$(node -p "require('./package.json').version")"
+          mkdir release-assets
+          cp "$TARBALL" release-assets/
+          cp "$BUNDLE_PATH" "release-assets/okproof-$version.intoto.jsonl"
+          cp "okproof-$version.spdx.json" "release-assets/okproof-$version.spdx.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          # A failed publish can be retried without overwriting the previous attempt.
+          name: ${{ steps.package.outputs.assets_name }}
+          path: release-assets/
+          if-no-files-found: error
       # Publish the tarball that was attested above, not a second pack of the same tree, so the attested bytes are
       # exactly the published bytes. --ignore-scripts: the prepublishOnly test run must not execute on the stamped tree.
       # No npm token is used: npm exchanges this job's OIDC identity (id-token: write) for a short-lived publish
       # credential, which exists only if this repository and workflow are registered as a trusted publisher for the
       # package on npmjs.com (RELEASING.md). --provenance records the source commit and workflow.
       - name: Publish the attested tarball
-        run: |
-          version="$(node -p "require('./package.json').version")"
-          npm publish "./okproof-$version.tgz" --provenance --access public --ignore-scripts
-      # Hand the tarball and its attestation bundle to the release-assets job,
-      # which is the only job here that may write to the release.
-      - name: Collect release assets
         env:
-          BUNDLE_PATH: ${{ steps.attest.outputs.bundle-path }}
+          TARBALL: ${{ steps.package.outputs.tarball }}
+          DIGEST: ${{ steps.package.outputs.sha256 }}
         run: |
-          version="$(node -p "require('./package.json').version")"
-          mkdir release-assets
-          cp "okproof-$version.tgz" release-assets/
-          cp "$BUNDLE_PATH" "release-assets/okproof-$version.intoto.jsonl"
-          cp "okproof-$version.spdx.json" "release-assets/okproof-$version.spdx.json"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: release-assets
-          path: release-assets/
-          if-no-files-found: error
+          printf '%s  %s\n' "$DIGEST" "$TARBALL" | sha256sum --check --strict
+          npm publish "$TARBALL" --provenance --access public --ignore-scripts
 
   # Attaches the packed tarball and its build-provenance attestation bundle to
   # the GitHub release, so the release carries a signed artifact (OpenSSF
@@ -124,14 +154,18 @@ jobs:
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: release-assets
+          # Use the successful producer attempt, including on downstream-only reruns.
+          name: ${{ needs.publish.outputs.assets_name }}
           path: release-assets
       - name: Upload to the release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.event.release.tag_name }}
           REPO: ${{ github.repository }}
+          TARBALL: ${{ needs.publish.outputs.tarball }}
+          DIGEST: ${{ needs.publish.outputs.sha256 }}
         run: |
+          printf '%s  %s\n' "$DIGEST" "release-assets/${TARBALL##*/}" | sha256sum --check --strict
           shopt -s nullglob
           files=(release-assets/okproof-*.tgz release-assets/okproof-*.intoto.jsonl release-assets/okproof-*.spdx.json)
           if [ "${#files[@]}" -ne 3 ]; then
@@ -193,7 +227,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
       - name: server.json matches this release

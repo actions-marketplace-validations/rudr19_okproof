@@ -1,7 +1,7 @@
 // Rendering for the PR comment, the job summary and the check run summary: one
 // body for all three, cut at a table-row boundary when it is too long, with
 // evidence linked to the CI run that produced it.
-import { renderLedgerMarkdown, safeCell, type Ledger } from './ledger.js';
+import { renderLedgerMarkdown, safeCell, VERDICTS, type Ledger } from './ledger.js';
 import { WIDE_CLAIM_NOTE_ABOVE, wideClaims } from './wide-claims.js';
 
 /** Hidden marker a rerun uses to find and update its own comment. */
@@ -79,6 +79,8 @@ export interface ReportGroup {
 export interface ReportOptions {
   /** Evidence cells link here (the CI run). */
   runUrl?: string;
+  /** Existing non-blocking run warnings supplied by the gate check publisher. */
+  advisories?: readonly string[];
 }
 
 const safeDir = (dir: string): string => [...dir].map((c) => (/[\w./-]/.test(c) ? c : '_')).join('');
@@ -92,9 +94,17 @@ export function renderReport(groups: ReportGroup[], gate?: { ok: boolean; proble
   const all = groups.flatMap((g) => g.ledgers);
   const proven = gate ? gate.ok : all.every((l) => l.entries.length > 0 && l.entries.every((e) => e.verdict === 'met'));
   const head = proven ? '## okproof: every criterion proven' : '## okproof: not proven yet';
-  const why = gate && !gate.ok && gate.problems.length ? ['', ...gate.problems.map((p) => `- ${p}`)] : [];
+  const entries = all.flatMap((l) => l.entries);
+  const counts = VERDICTS.map((v) => [v, entries.filter((e) => e.verdict === v).length] as const);
+  const met = counts.find(([v]) => v === 'met')?.[1] ?? 0;
+  const rest = counts.filter(([v, n]) => v !== 'met' && n > 0).map(([v, n]) => `${n} ${v}`);
+  // Counts describe saved/report entries only; the gate result above remains authoritative, including stale/missing proof.
+  const status = ['','**Reported ledger entries:** ' + [`${met} / ${entries.length} met`, ...rest].join(' · ')];
+  const advisories = [...new Set(options.advisories ?? [])];
+  const advisoryNote = advisories.length ? ['', '**Run advisories (non-blocking):**', ...advisories.slice(0, 8).map((w) => `- ${safeCell(w.length > 1024 ? w.slice(0, 1021) + '...' : w)}`), ...(advisories.length > 8 ? [`- ${advisories.length - 8} more advisories; see the gate log.`] : [])] : [];
+  const why = gate && !gate.ok && gate.problems.length ? ['', '**Gate findings:**', ...gate.problems.map((p) => `- ${p}`)] : [];
   const unproven = all.flatMap((l) => l.entries.filter((e) => e.verdict === 'unproven').map((e) => `#${l.issue} ${e.id}`));
-  const note = unproven.length ? ['', `Silence is not proof: ${unproven.join(', ')} only passed tests that made no assertions. Add a real assertion to each tagged test.`] : [];
+  const note = unproven.length ? ['', `Silence is not proof: ${unproven.join(', ')} did not establish qualifying assertion evidence. Review the recorded counts and configured policy, then rerun.`] : [];
   const short = all.flatMap((l) => l.entries.filter((e) => e.verdict === 'insufficient').map((e) => `#${l.issue} ${e.id} (E${e.level ?? 0} of E${e.required ?? 0})`));
   const levelNote = short.length ? ['', `Below the evidence level the criterion requires: ${short.join(', ')}. The Evidence column says what is missing.`] : [];
   const flaky = all.flatMap((l) => l.entries.filter((e) => e.verdict === 'flaky').map((e) => `#${l.issue} ${e.id}`));
@@ -106,5 +116,5 @@ export function renderReport(groups: ReportGroup[], gate?: { ok: boolean; proble
   const wideNote = wide.length ? ['', `Tests claiming more than ${WIDE_CLAIM_NOTE_ABOVE} criteria (one test standing in for many; check it really proves each, or set --max-claims):`, ...wide.map((w) => `- ${safeCell(w.title)}: ${w.ids.length} criteria (${w.ids.join(', ')})`)] : [];
   const multi = groups.length > 1;
   const sections = groups.flatMap((g) => [...(multi && g.dir !== undefined ? ['', `### Proof folder \`${safeDir(g.dir)}\``] : []), '', ...g.ledgers.map((l) => renderLedgerMarkdown(l, { evidenceUrl: options.runUrl }))]);
-  return [COMMENT_MARKER, head, ...why, ...note, ...levelNote, ...flakyNote, ...quarantineNote, ...wideNote, ...sections].join('\n');
+  return [COMMENT_MARKER, head, ...status, ...advisoryNote, ...why, ...note, ...levelNote, ...flakyNote, ...quarantineNote, ...wideNote, ...sections].join('\n');
 }

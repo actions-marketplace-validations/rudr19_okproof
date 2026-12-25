@@ -5,21 +5,51 @@ import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { proofDirs, takeValues } from './args.js';
 import type { EvidenceLevel } from './evidence.js';
-import { formatLevel } from './evidence.js';
-import { parseLedgerText, verdictLabel, type Ledger, type LedgerEntry } from './ledger.js';
+import { formatLevel, weakAssertionGuidance } from './evidence.js';
+import { staleness } from './gate.js';
+import { assertionOriginResolver, parseLedgerText, verdictLabel, type Ledger, type LedgerEntry } from './ledger.js';
+import { policyFromEnv } from './policy.js';
 import { parseProof, readJsonFileSafe, readProofFileSafe, type Criterion, type ProofFile } from './proof.js';
 import type { TagScope } from './tag-scope.js';
 import { ledgersFromResults, type LintRequest } from './trust.js';
 
 export const EXPLAIN_JSON_VERSION = 1;
 
-/** One sentence on why the entry has its verdict. Pure. */
+/** Plain-language explanation of why the entry has its verdict. Pure. */
 export function whyVerdict(entry: LedgerEntry | undefined, criterion: Pick<Criterion, 'id'>): string {
   if (!entry) return 'no ledger entry: ingest test results first (okproof ingest, or pass --results).';
+  if (entry.tests.length === 0 && entry.manual) {
+    const record = entry.manual.signed ? 'A signed manual record' : 'An unsigned manual record';
+    if (entry.verdict === 'met' && entry.manual.result === 'pass') return `${record} reports a pass for this criterion.`;
+    if (entry.verdict === 'failed' && entry.manual.result === 'fail') return `${record} reports a failure for this criterion.`;
+    if (entry.verdict === 'insufficient' && entry.manual.result === 'pass') {
+      const levels = entry.level !== undefined && entry.required !== undefined
+        ? ` provides E${entry.level} evidence, but the criterion requires E${entry.required}.`
+        : ' does not meet the required evidence level.';
+      return `${record}${levels} ${entry.gaps?.[0] ?? ''}`.trim();
+    }
+  }
   const notPassed = entry.tests.filter((t) => t.status !== 'passed');
   switch (entry.verdict) {
-    case 'met':
-      return `${entry.tests.length} claiming test${entry.tests.length === 1 ? '' : 's'} passed cleanly and at least one made a real assertion.${entry.quarantined?.length ? ` ${entry.quarantined.length} quarantined flaky test${entry.quarantined.length === 1 ? ' is' : 's are'} set aside and not counted.` : ''}`;
+    case 'met': {
+      const passed = entry.tests.filter((t) => t.status === 'passed');
+      const origin = assertionOriginResolver(entry);
+      const recorded = passed.some((t) => origin(t) === 'unspecified' && t.assertions !== undefined && t.assertions > 0);
+      const inferred = passed.some((t) => origin(t) === 'lint');
+      const ambiguous = passed.some((t) => origin(t) === 'ambiguous');
+      const unknown = passed.some((t) => origin(t) !== 'lint' && t.assertions === undefined);
+      const statements = [
+        String(passed.length) + ' claiming test' + (passed.length === 1 ? '' : 's') + ' passed cleanly.',
+        recorded ? 'At least one passing test records a positive assertion count (source unspecified).'
+          : ambiguous ? 'No positive assertion count can be attributed outside the ambiguous legacy association.'
+          : 'No positive assertion count outside recorded source lint is present.',
+        ...(inferred ? ['Source lint supplied static assertion evidence; the runner count is unknown.'] : []),
+        ...(ambiguous ? ['A legacy source-lint title matches multiple passing tests; assertion provenance is ambiguous.'] : []),
+        ...(unknown ? ['Some passing test assertion counts are unknown. Unknown counts do not establish that assertions ran; the compatibility policy may accept them.'] : []),
+      ];
+      if (entry.quarantined?.length) statements.push(String(entry.quarantined.length) + ' quarantined flaky test' + (entry.quarantined.length === 1 ? ' is' : 's are') + ' set aside and not counted.');
+      return statements.join(' ');
+    }
     case 'failed':
       return notPassed.length > 0
         ? `${notPassed.length} of ${entry.tests.length} claiming test${entry.tests.length === 1 ? '' : 's'} did not pass (${notPassed.map((t) => `${t.status}: ${t.title}`).join('; ')}). Every claiming test must pass.`
@@ -27,7 +57,7 @@ export function whyVerdict(entry: LedgerEntry | undefined, criterion: Pick<Crite
     case 'flaky':
       return `its tests passed only after a retry (${notPassed.map((t) => t.title).join('; ')}). A flaky pass is not proof: fix the test, or quarantine it with an owner and an expiry and gate with --allow-quarantined.`;
     case 'unproven':
-      return `the claiming tests passed but none asserted anything (${(entry.weak ?? entry.tests.map((t) => t.title)).join('; ')}). Silence is not proof: add a real assertion.`;
+      return `The claiming tests passed, but did not establish qualifying assertion evidence: ${weakAssertionGuidance(entry.tests, entry.weak).text}.`;
     case 'untested':
       return `no test title carries [okproof:${criterion.id}]. Tag a test, or run okproof suggest to find candidates.`;
     case 'insufficient':
@@ -59,6 +89,10 @@ export interface Explained {
 }
 
 export function explainEntry(proof: ProofFile, criterion: Criterion, entry: LedgerEntry | undefined, source: Explained['source']): Explained {
+  // Reword a saved E1 gap from recorded evidence without changing its stored grade or ledger.
+  const gaps = entry?.gaps ?? [];
+  const displayedGaps = entry?.verdict === 'unproven' && entry.level === 1 && gaps.length > 0
+    ? [weakAssertionGuidance(entry.tests, entry.weak, true).text, ...gaps.slice(1)] : gaps;
   return {
     schemaVersion: EXPLAIN_JSON_VERSION,
     command: 'explain',
@@ -71,14 +105,17 @@ export function explainEntry(proof: ProofFile, criterion: Criterion, entry: Ledg
     ...(entry?.required !== undefined ? { required: entry.required } : {}),
     why: whyVerdict(entry, criterion),
     tests: (entry?.tests ?? []).map((t) => ({ title: t.title, status: t.status, ...(t.assertions !== undefined ? { assertions: t.assertions } : {}), ...(t.evidence ? { evidence: t.evidence } : {}), ...(t.quarantined ? { quarantined: t.quarantined } : {}) })),
-    gaps: entry?.gaps ?? [],
+    gaps: displayedGaps,
   };
 }
 
 export function renderExplained(x: Explained): string[] {
   const lines = [`${x.id}  ${x.text}`];
   const level = x.level !== undefined && x.required !== undefined ? `   evidence ${formatLevel(x.level, x.required)}` : '';
-  lines.push(`verdict: ${x.verdict === 'unknown' ? 'unknown' : verdictLabel(x.verdict as LedgerEntry['verdict'])}${level}   (from ${x.source === 'results' ? 'the results you passed' : x.source === 'committed-ledger' ? 'the committed ledger file, which may be stale or hand-written' : 'no ledger'})`);
+  const label = x.verdict === 'unproven' && !weakAssertionGuidance(x.tests).recordedZeroOnly
+    ? 'UNPROVEN (insufficient assertion evidence)'
+    : x.verdict === 'unknown' ? 'unknown' : verdictLabel(x.verdict as LedgerEntry['verdict']);
+  lines.push(`verdict: ${label}${level}   (from ${x.source === 'results' ? 'the results you passed' : x.source === 'committed-ledger' ? 'the committed ledger file, which may be stale or hand-written' : 'no ledger'})`);
   lines.push(`why: ${x.why}`);
   lines.push(`claiming tests: ${x.tests.length}`);
   for (const t of x.tests) lines.push(`  ${t.status.padEnd(8)} ${t.title}${t.assertions !== undefined ? `  [${t.assertions} assertion${t.assertions === 1 ? '' : 's'}]` : '  [assertions unknown]'}${t.quarantined ? `  [quarantined: owner ${t.quarantined.owner}, expires ${t.quarantined.expires}]` : ''}${t.evidence ? `  (${t.evidence})` : ''}`);
@@ -132,12 +169,17 @@ export async function explainCriterion(req: ExplainRequest, opts: ExplainOptions
       const criterion = proof.criteria.find((c) => c.id === id);
       if (!criterion) continue;
       let entry: LedgerEntry | undefined;
+      let stale: string | undefined;
       let source: Explained['source'] = 'none';
       if (results.length > 0) {
         const quiet: string[] = [];
         let ledgers: Ledger[];
         try {
-          ledgers = await ledgersFromResults(dir, results, { format: opts.format, strictAssertions: opts.strictAssertions, lint: opts.lint, minLevel: opts.minLevel, tagScope: opts.tagScope, allowQuarantined: opts.allowQuarantined, report: (l) => quiet.push(l) });
+          ledgers = await ledgersFromResults(dir, results, {
+            format: opts.format, strictAssertions: opts.strictAssertions, lint: opts.lint, minLevel: opts.minLevel,
+            tagScope: opts.tagScope, allowQuarantined: opts.allowQuarantined, acceptManual: policyFromEnv().acceptManual,
+            report: (l) => quiet.push(l),
+          });
         } catch (e) {
           return { ok: false, error: `Could not read test results: ${errorMessage(e)}` };
         }
@@ -149,14 +191,19 @@ export async function explainCriterion(req: ExplainRequest, opts: ExplainOptions
           if ('text' in r) {
             // A committed ledger that fails validation is treated as no ledger here; okproof gate reports why.
             const parsed = parseLedgerText(r.text);
-            entry = parsed.ok ? parsed.ledger.entries.find((e) => e.id === id) : undefined;
-            source = entry ? 'committed-ledger' : 'none';
+            if (parsed.ok) {
+              stale = staleness(proof, parsed.ledger);
+              // Like the gate, withhold a known-stale ledger instead of attributing old evidence to current criteria.
+              if (!stale) entry = parsed.ledger.entries.find((e) => e.id === id);
+              source = stale || entry ? 'committed-ledger' : 'none';
+            }
           }
         } catch {
           /* no ledger yet */
         }
       }
       const x = explainEntry(proof, criterion, entry, source);
+      if (stale) x.why = `The current criterion is not proven by this ledger. ${stale}`;
       return { ok: true, lines: req.json ? [JSON.stringify(x)] : renderExplained(x) };
     }
   }

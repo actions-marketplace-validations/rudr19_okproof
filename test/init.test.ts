@@ -1,12 +1,12 @@
 import { cleanEnv } from './helpers/clean-env.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { runInit, AGENT_MARKER, AGENT_SNIPPET, RUNNERS } from '../src/init.js';
+import { runInit, agentSnippet, AGENT_MARKER, AGENT_SNIPPET, RUNNERS } from '../src/init.js';
 import { parseProof } from '../src/proof.js';
 import { packageVersion } from '../src/release-info.js';
 
@@ -165,8 +165,11 @@ test('CLI: okproof init --agents --workflow --runner playwright --yes', async ()
 });
 
 test('README carries the exact agent snippet that init writes', async () => {
+  // The copyable README snippet pins the published version; actual init pins its installed package.
   const readme = await readFile(fileURLToPath(new URL('../../README.md', import.meta.url)), 'utf8');
-  assert.ok(readme.split('\r\n').join('\n').includes(AGENT_SNIPPET.trimEnd()), 'README snippet drifted from src/init.ts AGENT_SNIPPET');
+  const published = (await readFile(fileURLToPath(new URL('../../site/published-version.txt', import.meta.url)), 'utf8')).trim();
+  assert.match(published, /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/);
+  assert.ok(readme.split('\r\n').join('\n').includes(agentSnippet(published).trimEnd()), 'README snippet drifted from src/init.ts agentSnippet for the reviewed published version');
 });
 
 test('no doc links to the removed governance files', async () => {
@@ -180,4 +183,70 @@ test('init --workflow without --split still writes the single okproof.yml only',
   const cwd = await tmp();
   const r = await runInit({ cwd, workflow: true });
   assert.deepEqual(r.created.filter((f) => f.includes('workflows')), ['.github/workflows/okproof.yml']);
+});
+
+test('CTRF init prints fresh runner-appropriate next steps, with or without workflow', async () => {
+  for (const options of [[], ['--workflow'], ['--workflow', '--split']]) {
+    const cwd = await tmp();
+    const r = spawnSync(process.execPath, [cli, 'init', '--runner', 'ctrf', ...options], { cwd, encoding: 'utf8', env: cleanEnv() });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /CTRF reporter[^\n]*ctrf-report\.json/);
+    assert.match(r.stdout, /gate --results ctrf-report\.json --strict-assertions/);
+    assert.match(r.stdout, /unknown|omits assertion counts/);
+    assert.match(r.stdout, /--lint/);
+    assert.match(r.stdout, /persist[^\n]*ingest ctrf-report\.json --strict-assertions/i);
+    assert.doesNotMatch(r.stdout, /JUnit reporter|ingest junit\.xml/);
+    if (options.length === 1) assert.match(await read(cwd, '.github/workflows/okproof.yml'), /results: ctrf-report\.json/);
+  }
+});
+
+test('runner-specific guidance leaves existing JUnit and Playwright paths intact', async () => {
+  for (const options of [[], ['--workflow'], ['--workflow', '--split']]) {
+    const cwd = await tmp();
+    const r = spawnSync(process.execPath, [cli, 'init', '--runner', 'junit', ...options], { cwd, encoding: 'utf8', env: cleanEnv() });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /JUnit reporter/);
+    assert.match(r.stdout, /gate --results junit\.xml --strict-assertions --strict-relevance --lint/);
+    assert.match(r.stdout, /ingest junit\.xml --strict-assertions --strict-relevance --lint/);
+    assert.match(r.stdout, /Action's default assertion and relevance settings/);
+    assert.match(r.stdout, /unknown count.*qualifying.*evidence/i);
+    assert.doesNotMatch(r.stdout, /ctrf-report\.json/);
+  }
+  const pw = await runInit({ cwd: await tmp(), runner: 'playwright', workflow: true });
+  assert.match(pw.lines.join('\n'), /gate --results okproof-results\.json --strict-assertions/);
+});
+
+test('printed CI setup reuses the chosen issue and runner without adding a placeholder', async t => {
+  const workflows: string[] = [];
+  for (const printed of [true, false]) {
+    const cwd = await tmp();
+    t.after(() => rm(cwd, { recursive: true, force: true }));
+    const env = cleanEnv({ NODE_TEST_CONTEXT: undefined, OKPROOF_NO_COMMENT: '1' });
+    const run = (...args: string[]) => spawnSync(process.execPath, [cli, ...args], { cwd, env, encoding: 'utf8' });
+    const initial = run('init', '--issue', '77', '--title', 'Token length', '--runner', 'junit');
+    assert.equal(initial.status, 0, initial.stderr);
+    const proof = '## #77 Token length\n- [ ] {#length} Token has three letters.\n';
+    await writeFile(join(cwd, '.okproof/77.md'), proof);
+    await writeFile(join(cwd, 'token.test.mjs'), "import {test} from 'node:test';\nimport assert from 'node:assert/strict';\nconst token='abc';\ntest('token length [okproof:77.length]',()=>assert.equal(token.length,3));\n");
+    const native = spawnSync(process.execPath, ['--test', '--test-reporter=junit', '--test-reporter-destination=results.xml', 'token.test.mjs'], { cwd, env, encoding: 'utf8' });
+    assert.equal(native.status, 0, native.stdout + native.stderr);
+    const gate = () => run('gate', '--results', 'results.xml', '--strict-assertions', '--lint', '--json');
+    assert.equal(gate().status, 0);
+    const command = /^  5\. Add CI with: npx okproof (.+)$/m.exec(initial.stdout)?.[1];
+    assert.ok(command, initial.stdout);
+    // Older guidance required filling in the runner; exercise that ordinary flow too.
+    // Execute only its literal CLI arguments, not a shell.
+    const followup = printed
+      ? run(...command.replace('<runner>', 'junit').split(' '))
+      : run('init', '--issue', '77', '--workflow', '--runner', 'junit');
+    assert.equal(followup.status, 0, followup.stdout + followup.stderr);
+    const final = gate();
+    assert.equal(final.status, 0, final.stdout + final.stderr);
+    assert.equal(JSON.parse(final.stdout).ok, true);
+    assert.deepEqual(await readdir(join(cwd, '.okproof')), ['77.md']);
+    assert.equal(await read(cwd, '.okproof/77.md'), proof);
+    assert.equal(command, 'init --issue=77 --workflow --runner=junit');
+    workflows.push(await read(cwd, '.github/workflows/okproof.yml'));
+  }
+  assert.equal(workflows[0], workflows[1]);
 });

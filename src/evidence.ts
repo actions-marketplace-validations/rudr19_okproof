@@ -19,6 +19,7 @@ import { join } from 'node:path';
 import type { TestOutcome } from './ledger.js';
 import type { ProofFile } from './proof.js';
 import { criteriaHash, readVerifyFile } from './verify/ledger.js';
+import { revertReceiptProblem, revertCoveredIds } from './revert-evidence.js';
 import { readManualEvidence, SIGNED_LEVEL, UNSIGNED_LEVEL, type ManualEvidence } from './manual-evidence.js';
 
 export type EvidenceLevel = 0 | 1 | 2 | 3 | 4;
@@ -158,7 +159,7 @@ export function bindingProblem(name: string, parsed: unknown, hash: string, ci: 
  * Reads the optional adversarial files for one proof file, and says which it ignored and why:
  *   verify-<n>.json  written by okproof verify; verdict "held" supports E3
  *   diff-<n>.json    written by okproof diff ({"criteriaHash", "produced", "criteria": [{"id", "status"}]}, or a "results" list/map)
- *   revert-<n>.json  same; the statuses "proven-by-change" and "covered" support E3
+ *   revert-<n>.json  v2 observed tagged failure receipts support E3 only for covered criteria.
  * Every file must carry the proof file's criteriaHash, and in GitHub Actions a `produced` stamp with this job's run id
  * and attempt, so a file committed in a pull request supplies nothing. A missing, unreadable or malformed file simply
  * supplies no evidence (the gate reports a bad verify file itself).
@@ -201,7 +202,12 @@ export async function readAdversarialDetailed(dir: string, proof: ProofFile, opt
       ignored.push(why);
       continue;
     }
-    for (const [id, status] of changeEntries(parsed)) if (BY_CHANGE.has(status)) entry(id).byChange = true;
+    if (kind === 'revert') {
+      const expectedIds = proof.criteria.map((c) => c.id);
+      const problem = revertReceiptProblem(parsed, expectedIds);
+      if (problem) ignored.push(`${name} ignored: ${problem}`);
+      else for (const id of revertCoveredIds(parsed, expectedIds)) entry(id).byChange = true;
+    } else for (const [id, status] of changeEntries(parsed)) if (BY_CHANGE.has(status)) entry(id).byChange = true;
   }
   if (options.acceptManual) {
     const m = await readManualEvidence(dir, proof);
@@ -258,7 +264,7 @@ export interface EvidenceInput {
   /** The test-derived verdict, before the required level is applied. */
   base: 'met' | 'failed' | 'unproven' | 'untested';
   tests: TestOutcome[];
-  /** Titles of passing tests that asserted nothing. */
+  /** Titles of passing tests whose assertion evidence did not qualify under the current policy. */
   weak: string[];
   adversarial?: Adversarial;
   ci?: CiContext;
@@ -273,6 +279,20 @@ export interface EvidenceGrade {
 }
 
 const list = (titles: string[]): string => titles.map((t) => `"${t}"`).join(', ');
+
+/** Presentation only: explain recorded weak assertion evidence without inferring what ran. */
+export function weakAssertionGuidance(tests: readonly Pick<TestOutcome, 'title' | 'status' | 'assertions'>[], weakTitles?: readonly string[], nonTrivial = false): { recordedZeroOnly: boolean; text: string } {
+  const weak = tests.filter((t) => t.status === 'passed' && (!weakTitles?.length || weakTitles.includes(t.title)));
+  const unknown = weak.filter((t) => t.assertions === undefined);
+  const zero = weak.filter((t) => t.assertions === 0);
+  const other = weak.filter((t) => t.assertions !== undefined && t.assertions > 0);
+  const names = (outcomes: typeof weak) => list([...new Set(outcomes.map((t) => t.title))]);
+  const next: string[] = [];
+  if (unknown.length) next.push(`assertion counts are unknown for ${names(unknown)}: use an assertion-aware reporter or qualifying source lint where permitted, then re-run`);
+  if (zero.length) next.push(`add a real${nonTrivial ? ', non-trivial' : ''} assertion to ${names(zero)}: recorded zero qualifying assertions`);
+  if (other.length) next.push(`review recorded assertion evidence and policy for ${names(other)}; the evidence did not establish a qualifying assertion`);
+  return { recordedZeroOnly: weak.length > 0 && zero.length === weak.length, text: next.join('; ') || 'review the recorded assertion evidence and policy for the tagged tests' };
+}
 
 /** What it takes to reach level `k`, given the state of the criterion. */
 function gapFor(k: 1 | 2 | 3 | 4, i: EvidenceInput, level: EvidenceLevel): string {
@@ -293,7 +313,7 @@ function gapFor(k: 1 | 2 | 3 | 4, i: EvidenceInput, level: EvidenceLevel): strin
     if (notPassed.length > 0) parts.push(`every tagged test must pass cleanly, not fail, flake or skip: ${list(notPassed.map((t) => t.title))}`);
     if (level < 1 && i.tests.length === 0) parts.push(`add a passing tagged test [okproof:${i.id}] with a real assertion`);
     const weak = passed.filter((t) => i.weak.includes(t.title));
-    if (weak.length > 0) parts.push(`add a real, non-trivial assertion to ${list(weak.map((t) => t.title))}`);
+    if (weak.length > 0) parts.push(weakAssertionGuidance(weak, undefined, true).text);
     const unrelated = passed.filter((t) => t.unrelatedTo?.includes(i.id) === true && !i.weak.includes(t.title));
     if (unrelated.length > 0) parts.push(`lint says ${list(unrelated.map((t) => t.title))} never mentions what the criterion is about; make the test exercise it`);
     return parts.join('; ') || 'a tagged test must pass cleanly with a real assertion that exercises the criterion';
@@ -305,7 +325,10 @@ function gapFor(k: 1 | 2 | 3 | 4, i: EvidenceInput, level: EvidenceLevel): strin
   }
   if (i.requireRedFirst && !i.adversarial?.redFirst) return `prove it red-first: run okproof red-first --base <ref> --test "<command>" --results <file> in the CI job, so a test for ${i.id} is seen failing on the base commit and passing on HEAD`;
   if (!i.ci?.resultsBound) return 'produce it in CI: run okproof gate --results <file> --proof-matches-base in the CI job (the GitHub Action does)';
-  return 'the .okproof/ folder differs from the base branch; E4 needs it unchanged in the pull request, so land the proof and verifier files first';
+  // proofMatchesBase is an affirmative attestation, not the result of a tri-state comparison.
+  // Without it, the folder may be unchanged, different, or not compared at all.
+  if (!i.ci.proofMatchesBase) return 'the .okproof/ folder has not been confirmed unchanged from the base branch; E4 requires that confirmation; if the folder differs, land the proof and verifier files first';
+  return 'the proof-base match has been supplied, along with the current results; reach E3 before E4';
 }
 
 /** The generic gap for level `k`, used when a stored ledger does not carry its own. */

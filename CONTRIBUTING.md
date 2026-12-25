@@ -52,9 +52,11 @@ npm test       # builds, then runs the test suite
 npm run smoke  # checks the published package layout
 ```
 
-Useful while working:
+Useful while working (run a focused compiled test while iterating, then run the full `npm test` before review):
 
 ```bash
+npm run build
+node --test dist/test/cli-help.test.js       # an example focused test
 node dist/src/cli.js check                  # the CLI from your build
 node dist/src/cli.js lint --tests test/     # okproof lints its own tests
 npm run demo                                # the end-to-end demo (needs Chrome, Node 22)
@@ -74,10 +76,11 @@ Windows is supported and tested in CI. The repo uses LF line endings
 - **Linear-time parsing.** Never build a `RegExp` from user input, and avoid
   nested quantifiers and lazy wildcards next to optional runs. CodeQL flags
   these, and so will the reviewer.
-- **Keep the principle intact:** untested, flaky, skipped or assertion-less
-  results never count as proven. That rule is the product.
-- **Don't name other products** in code, docs, tests or release notes. Describe
-  okproof by what it does.
+- **Keep the principle intact:** untested, flaky, skipped or known-zero results
+  do not supply proof. Unknown assertion counts can qualify under the CLI’s
+  compatibility default; strict assertions require a positive count or eligible
+  source lint. Static lint is not a runtime count. See [assertion evidence](docs/assertion-proof.md).
+- Describe okproof by what it does. Name supported tools where relevant; avoid unrelated promotion.
 
 ## Commits and sign-off
 
@@ -89,11 +92,12 @@ git commit -s -m "Fix JUnit names that contain >"
 ```
 
 You sign off **as yourself**, for work you wrote or have the right to submit. The
-`DCO` check fails the PR if any commit is missing the line. To fix commits you
-already made:
+`DCO` check fails the PR if any commit is missing the line. To repair your own commits,
+verify the PR target branch and commit range first. Sign only commits you can certify:
 
 ```bash
-git rebase --signoff origin/main && git push --force-with-lease
+git rebase --signoff <target-ref> # only your own certified commits
+git push --force-with-lease      # only your own PR branch
 ```
 
 Use the email you are happy to have public, or your GitHub `noreply` address
@@ -150,7 +154,8 @@ workflow job names and required status-check contexts in sync.
 | `review` | Dependency review | No vulnerable dependency (moderate or worse) and no denied licence ([docs/sbom-and-licences.md](docs/sbom-and-licences.md)) |
 | `action` | Action self-test | The GitHub Action proves its own fixture |
 
-The `cla` workflow is advisory because commenting does not re-trigger it. The
+The `cla` workflow is advisory because commenting does not re-trigger it.
+After commenting, ask a maintainer to rerun the CLA check. The
 [CLA agreement](#contributor-license-agreement) still applies. Other repository
 workflows run on their own triggers.
 
@@ -158,6 +163,22 @@ If CodeQL reports an alert on your change, fix it in code first. If the code
 does exactly what it is meant to (for example, `sync` writing the issue checklist
 into the proof file), explain that in the PR and the maintainer will dismiss it
 with a recorded reason.
+
+### Workflow syntax pilot
+
+Pull requests changing `.github/workflows/` or the actionlint configuration run a
+separate, read-only **Workflow lint** job. It checks all GitHub Actions workflow
+files with [actionlint v1.7.12](https://github.com/rhysd/actionlint/releases/tag/v1.7.12);
+the workflow pins the Linux archive and checks the published SHA-256 before
+extracting or running it. This pilot is not a new required status check and does
+not change the existing CI matrix or protection rules.
+
+To reproduce locally with that verified release binary, run `actionlint -shellcheck= -pyflakes= -no-color`
+from the repository root. This is workflow structural and expression validation,
+not shell or Python script lint: optional ShellCheck and Pyflakes checks are
+explicitly disabled so the run does not depend on runner-installed tools. Review
+any reported error instead of adding a blanket ignore. Measure hosted execution
+time and findings before deciding whether to require this job.
 
 ## Pull request flow
 
@@ -180,8 +201,7 @@ something related to the criterion.
 ## Maintainers
 
 okproof is maintained by [@hexrkp](https://github.com/hexrkp), through the [@okproof](https://github.com/okproof) account.
-The project has had no independent review yet. Independent reviews from other
-people are welcome and are what the project is looking for.
+Independent technical reviews from other people are welcome.
 
 ## Reviews and decisions
 

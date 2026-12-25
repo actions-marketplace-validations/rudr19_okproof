@@ -4,19 +4,21 @@
 // result, the evidence level against the level required, the tests that claim it (file and
 // line when lint can find them) and whether each claiming test file changed in this pull
 // request, and the flags a reviewer should look at. It reads files only; it never runs tests.
-import { diffCriteria, describeChange, proofDirRelative, resolveCriteriaBase, type CriteriaChange } from './criteria-diff.js';
-import { gitTimeoutMs } from './git-util.js';
+import { diffCriteria, describeChange, proofDirRelative, resolveCriteriaBaseInfo, type CriteriaChange } from './criteria-diff.js';
+import { existingLocalRealpath, gitTimeoutMs } from './git-util.js';
 import { formatLevel, type EvidenceLevel } from './evidence.js';
 import type { TagScope } from './tag-scope.js';
 import type { Ledger, LedgerEntry, TestOutcome } from './ledger.js';
 import { matchTestName, type LintResult } from './lint.js';
-import { loadResults, splitResultsSpec } from './results-merge.js';
+import { loadResults, sha256Hex, splitResultsSpec } from './results-merge.js';
+import { readProofFileSafe } from './proof.js';
+import { parseMarker, proofDigest } from './provenance.js';
 import { ledgersFromResults, type LintRequest } from './trust.js';
 import { repoRoot } from './worktree.js';
 import { retaggedTests, type Retagged } from './retagged.js';
 import { spawnSync } from 'node:child_process';
 import { realpathSync } from 'node:fs';
-import { isAbsolute, relative, resolve, sep, win32 } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep, win32 } from 'node:path';
 
 export interface ReviewTest {
   title: string;
@@ -46,7 +48,7 @@ export interface Review {
   schemaVersion: 1;
   base?: string;
   rows: ReviewRow[];
-  /** Notes about the results files themselves (for example that retries are invisible in Playwright's JUnit output). */
+  /** Notes about comparison scope and results files (for example invisible retries in Playwright's JUnit output). */
   warnings: string[];
   /** Criteria changes with no row to attach to (removed criteria). */
   removed: CriteriaChange[];
@@ -136,7 +138,9 @@ function knownFile(file: string, paths: ReviewPaths, scopedClaims: SourceClaim[]
   let candidates: (string | undefined)[];
   if (isAbsolute(normalized)) {
     const throughCwd = under(inputCwd, normalized);
+    const physical = existingLocalRealpath(normalized, root);
     candidates = [
+      physical === undefined ? undefined : under(root, physical),
       under(root, normalized),
       paths.checkoutAlias ? under(paths.checkoutAlias, normalized) : undefined,
       throughCwd ? under(root, resolve(cwd, throughCwd)) : undefined,
@@ -169,11 +173,41 @@ function sourceLocation(title: string, claims: SourceClaim[], file: string | und
   return ambiguous ? undefined : best;
 }
 
+// Inspect the unauthenticated local marker only. The raw hash comparison
+// checks consistency with the currently evaluated proof snapshot, not authenticity.
+async function reviewSourceNote(dir: string, ledger: Ledger, folder?: number): Promise<string> {
+  const label = `#${ledger.issue}${folder === undefined ? '' : ` (proof folder ${folder})`}`;
+  let text: string | undefined;
+  try {
+    const read = await readProofFileSafe(join(dir, `${ledger.issue}.md`));
+    if ('text' in read && ledger.proof_sha256 !== undefined && sha256Hex(read.text) === ledger.proof_sha256) text = read.text;
+  } catch { /* marker unavailable; do not expose the read error or path */ }
+  const marker = text === undefined ? undefined : parseMarker(text);
+  const source = marker?.issueSha256 === undefined ? 'unknown' : `\`${marker.issueSha256}\``;
+  const syncProof = marker?.proofSha256 === undefined ? 'unknown' : `\`${marker.proofSha256}\``;
+  const local = text === undefined || marker?.proofSha256 === undefined ? 'unknown'
+    : proofDigest(text) === marker.proofSha256 ? 'matches recorded sync proof digest' : 'differs from recorded sync proof digest';
+  const record = text === undefined ? ' (record unavailable)' : marker === undefined ? ' (unrecorded)' : '';
+  return `- ${label}${record}: recorded source digest: ${source}; recorded sync proof digest: ${syncProof}; local proof: ${local}; source record: unverified; live source not checked.`;
+}
+
 export async function buildReview(opts: ReviewOptions): Promise<Review> {
+  return buildReviewInternal(opts);
+}
+
+/** CLI Markdown only: local marker advisories are not part of the Review JSON. */
+export async function buildReviewMarkdown(opts: ReviewOptions): Promise<string> {
+  const sourceNotes: string[] = [];
+  const review = await buildReviewInternal(opts, sourceNotes);
+  return renderReviewWithNotes(review, sourceNotes);
+}
+
+async function buildReviewInternal(opts: ReviewOptions, sourceNotes?: string[]): Promise<Review> {
   const inputCwd = resolve(opts.cwd ?? process.cwd());
   const root = physicalPath(repoRoot(inputCwd));
   const cwd = physicalPath(inputCwd);
-  const baseSha = opts.base === undefined ? undefined : resolveCriteriaBase(root, opts.base);
+  const baseInfo = opts.base === undefined ? undefined : resolveCriteriaBaseInfo(root, opts.base);
+  const baseSha = baseInfo?.sha;
   const paths: ReviewPaths = {
     root,
     cwd,
@@ -184,7 +218,7 @@ export async function buildReview(opts: ReviewOptions): Promise<Review> {
   };
   const rows: ReviewRow[] = [];
   const removed: CriteriaChange[] = [];
-  const warnings: string[] = [];
+  const warnings: string[] = baseInfo?.note ? [baseInfo.note] : [];
   // Lint's glob matcher uses paths relative to its scan directory. An absolute literal path already works as-is.
   const lintSpec = opts.lint?.tests;
   const lintRequest: LintRequest = {
@@ -196,7 +230,7 @@ export async function buildReview(opts: ReviewOptions): Promise<Review> {
   // Read the results once: every proof folder shares the run, and the notes about the files belong to the review.
   const loaded = await loadResults(splitResultsSpec(opts.results), { format: opts.format, cwd });
   warnings.push(...loaded.warnings);
-  for (const inputDir of opts.dirs) {
+  for (const [folder, inputDir] of opts.dirs.entries()) {
     const dir = resolve(cwd, inputDir);
     let lint: LintResult | undefined;
     const ledgers: Ledger[] = await ledgersFromResults(dir, opts.results, { format: opts.format, cwd, lint: lintRequest, onLint: (l) => void (lint = l), loaded, minLevel: opts.minLevel, proofMatchesBase: opts.proofMatchesBase, tagScope: opts.tagScope, allowQuarantined: opts.allowQuarantined, strictAssertions: opts.strictAssertions });
@@ -213,6 +247,7 @@ export async function buildReview(opts: ReviewOptions): Promise<Review> {
       }
     }
     for (const ledger of ledgers) {
+      if (sourceNotes) sourceNotes.push(await reviewSourceNote(dir, ledger, opts.dirs.length > 1 ? folder + 1 : undefined));
       for (const e of ledger.entries) rows.push(rowFor(ledger.issue, e, changes, where.get(e.id) ?? [], paths));
     }
     removed.push(...changes.filter((c) => c.kind === 'removed' || c.kind === 'file-removed'));
@@ -261,9 +296,14 @@ function rowFor(issue: string, e: LedgerEntry, changes: CriteriaChange[], claims
 export const cell = (s: string): string => s.replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/</g, '&lt;').replace(/\r?\n/g, ' ');
 
 export function renderReviewMarkdown(r: Review): string {
+  return renderReviewWithNotes(r, []);
+}
+
+function renderReviewWithNotes(r: Review, sourceNotes: string[]): string {
   const lines: string[] = ['### okproof · reviewer table', ''];
+  for (const w of r.warnings) lines.push(`> ${cell(w.replace(/^okproof: /, ''))}`, '');
+  if (sourceNotes.length > 0) lines.push('**Unverified local sync-marker records:**', 'The second proof read only checks consistency with the currently evaluated snapshot. Local proof status compares content with the recorded sync digest; neither authenticates the marker or source.', ...sourceNotes, '');
   if (r.rows.length === 0 && r.removed.length === 0) return lines.concat('No criteria to review.').join('\n');
-  for (const w of r.warnings) lines.push(`> ${w.replace(/^okproof: /, '')}`, '');
   if (!r.base) lines.push('_No base given: the criteria-change and "test changed" columns are blank. Pass `--base <ref>`._', '');
   lines.push('| Criterion | Change | Result | Level | Claiming tests | Flags |', '| --- | --- | --- | --- | --- | --- |');
   for (const row of r.rows) {

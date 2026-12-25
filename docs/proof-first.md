@@ -1,8 +1,6 @@
 # The proof-first checks
 
-okproof's rule is that an auditor should try to disprove "done", and that silence is not proof. These checks add the ways a green run can still be wrong: it was incomplete, it tested a different build, it fixed one example of a bug but not the bug, it never tried two people at once, or the brief says something the criteria do not.
-
-Everything here is deterministic. None of it calls a model.
+Silence is not proof: try to disprove "done". A green run can be incomplete, target the wrong build, cover only one bug variant, miss concurrency cases, or miss rules in the brief. These checks are deterministic and use no model.
 
 ## Partial runs
 
@@ -51,8 +49,8 @@ Still needs a live check after deploy: 7.1 (E2, unit-level).
 ```
 
 - Counts per verdict, including `partial` and `wrong-build`.
-- One blocking reason, in this order: wrong build, a failed criterion, an incomplete run, insufficient evidence, tests that assert nothing, no test.
-- "Still needs a live check after deploy": criteria that are `met` with evidence below E3. E1 and E2 mean passing tagged tests only; `okproof verify` never drove the running app for them. They are labelled `unit-level` when no claiming test points at a trace, screenshot or video, and `test-only` otherwise. This is a heuristic on the evidence strings the runner reports, not a measurement of what the test touched.
+- One blocking reason, in this order: wrong build, failed, flaky, incomplete run, insufficient evidence, insufficient qualifying assertion evidence, no test.
+- "Still needs a live check after deploy": criteria that are `met` with evidence below E3. Labels: `manual record` for accepted manual evidence without tagged tests, `unit-level` without a trace, screenshot or video, and `test-only` otherwise. These are heuristics on recorded evidence, not measurements or deployment guarantees.
 
 ## Root-cause variants
 

@@ -3,11 +3,11 @@
 import { errorMessage } from '../errors.js';
 import { runCommit, runTime } from '../run-identity.js';
 import { slugFor } from '../stable-ids.js';
-import { mkdir, open, readFile, readdir, stat } from 'node:fs/promises';
+import { mkdir, readFile, readdir } from 'node:fs/promises';
 import { lstatSync, realpathSync } from 'node:fs';
 import { gitAsync } from '../git-util.js';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { parseProof, type ProofFile } from '../proof.js';
+import { MAX_JSON_BYTES, MAX_PROOF_BYTES, parseProof, readRegularFileCappedWithMtime, type ProofFile } from '../proof.js';
 import { finalize } from '../finalize.js';
 import { prepareOutcomes } from '../prepare.js';
 import { loadResults, runIdentity } from '../results-merge.js';
@@ -16,7 +16,7 @@ import { describePolicy, policyFromEnv } from '../policy.js';
 import { lintTests } from '../lint.js';
 import { renderSuggestions, suggestTests } from '../suggest.js';
 import { explainCriterion } from '../explain.js';
-import type { Ledger, LedgerEntry, Verdict } from '../ledger.js';
+import { parseLedgerText, type Ledger, type LedgerEntry, type Verdict } from '../ledger.js';
 import { evaluateGate, staleness } from '../gate.js';
 import { ledgersFromResults } from '../trust.js';
 import { assertWritableLeaf, safeWriteFile } from '../safe-write.js';
@@ -190,18 +190,16 @@ async function loadProofs(dirAbs: string, shown: string, issue: string | undefin
   const out: LoadedProof[] = [];
   for (const file of md) {
     const full = join(dirAbs, file);
-    // One handle for both, so the time and the text come from the same file
-    // (CodeQL js/file-system-race).
-    const fh = await open(full, 'r');
+    // Use the same bounded regular-file reader as the gate, with time and text from one handle.
     try {
-      const mtimeMs = (await fh.stat()).mtimeMs;
-      try {
-        out.push({ file, proof: parseProof(await fh.readFile('utf8')), mtimeMs });
-      } catch (e) {
-        out.push({ file, error: errorMessage(e), mtimeMs });
+      const read = await readRegularFileCappedWithMtime(full, MAX_PROOF_BYTES);
+      if ('skipped' in read) out.push({ file, error: read.skipped, mtimeMs: 0 });
+      else {
+        try { out.push({ file, proof: parseProof(read.text), mtimeMs: read.mtimeMs }); }
+        catch (e) { out.push({ file, error: errorMessage(e), mtimeMs: read.mtimeMs }); }
       }
-    } finally {
-      await fh.close();
+    } catch (e) {
+      out.push({ file, error: errorMessage(e), mtimeMs: 0 });
     }
   }
   return out;
@@ -245,6 +243,17 @@ interface Row {
   entry: LedgerEntry;
 }
 
+// Like the gate and evidence gap, distinguish a recorded skip from a failing test.
+function failedStatusAction(entry: LedgerEntry): string {
+  const blockers = entry.tests.filter((t) => t.status !== 'passed');
+  if (blockers.length > 0 && blockers.every((t) => t.status === 'skipped')) {
+    return blockers.length === 1
+      ? 'a tagged test was skipped; run the skipped test to collect evidence'
+      : 'tagged tests were skipped; run the skipped tests to collect evidence';
+  }
+  return 'a tagged test failed; fix the code (not the criterion) and re-run';
+}
+
 function mergeLedger(proof: ProofFile, ledger: Ledger | undefined): Row[] {
   return proof.criteria.map((c) => {
     const found = ledger?.entries?.find((e) => e.id === c.id);
@@ -258,18 +267,32 @@ function mergeLedger(proof: ProofFile, ledger: Ledger | undefined): Row[] {
 
 async function readLedger(dirAbs: string, issue: string, warnings: string[]): Promise<{ ledger?: Ledger; mtimeMs?: number }> {
   const path = join(dirAbs, `ledger-${issue}.json`);
-  let raw: string;
   try {
-    raw = await readFile(path, 'utf8');
+    const read = await readRegularFileCappedWithMtime(path, MAX_JSON_BYTES);
+    if ('skipped' in read) return {}; // evaluateGate reports the reason from the same reader.
+    const parsed = parseLedgerText(read.text);
+    if (!parsed.ok) {
+      if (parsed.invalidJson) warnings.push(`#${issue}: ledger-${issue}.json is not valid JSON; treating every criterion as untested. Re-run the tests.`);
+      return {};
+    }
+    return { ledger: parsed.ledger, mtimeMs: read.mtimeMs };
   } catch {
     return {};
   }
-  try {
-    return { ledger: JSON.parse(raw) as Ledger, mtimeMs: (await stat(path)).mtimeMs };
-  } catch {
-    warnings.push(`#${issue}: ledger-${issue}.json is not valid JSON; treating every criterion as untested. Re-run the tests.`);
-    return {};
-  }
+}
+
+// Status is remediation guidance, not an inference that assertions did or did not run.
+function unprovenStatusAction(entry: LedgerEntry): string {
+  const weak = entry.tests.filter((t) => t.status === 'passed' && (!entry.weak?.length || entry.weak.includes(t.title)));
+  const names = (tests: typeof weak) => tests.map((t) => quoteData(t.title)).join(', ');
+  const unknown = weak.filter((t) => t.assertions === undefined);
+  const zero = weak.filter((t) => t.assertions === 0);
+  const other = weak.filter((t) => t.assertions !== undefined && t.assertions > 0);
+  const next: string[] = [];
+  if (unknown.length) next.push(`assertion counts are unknown for ${names(unknown)}: use an assertion-aware reporter and re-run`);
+  if (zero.length) next.push(`add a real assertion to ${names(zero)}: recorded zero qualifying assertions`);
+  if (other.length) next.push(`recorded assertion evidence for ${names(other)} is marked insufficient: review its source and the policy used when the ledger was built`);
+  return next.join('; ') || 'review the insufficient assertion evidence for the tagged tests';
 }
 
 const okproof_status: ToolDefinition = {
@@ -278,7 +301,7 @@ const okproof_status: ToolDefinition = {
   description:
     'The definition of done. Call this BEFORE telling the user a task is finished. Reports, per issue, which acceptance criteria are ' +
     'proven (met), failed or untested, based on the ledger the test run wrote. The first line is the verdict ("Done" or "Not done"); ' +
-    'a "Next steps" list names every unmet criterion and its tag. Untested counts as not done, and so does "unproven" (the tagged tests passed but asserted nothing). ' +
+    'a "Next steps" list names every unmet criterion and its tag. Untested counts as not done, and so does "unproven" (the tagged tests passed but lack qualifying assertion evidence). ' +
     'Each row shows its evidence level against the level it requires, e.g. [E2/E3 ▰▰▱]; "insufficient" means the tests pass but the criterion needs stronger evidence, and a "Raise the evidence" list gives the next step for each criterion.',
   inputSchema: {
     type: 'object',
@@ -373,17 +396,17 @@ const okproof_status: ToolDefinition = {
         body.push(`  ${e.verdict.toUpperCase()}  ${e.id} ${quoteData(e.text)}${lvl}${e.tests.length > 0 ? ` (${evidence})` : ''}`);
         if (ledger && e.level !== undefined && e.level < 4 && e.verdict !== 'failed') {
           const to = (e.level + 1) as 1 | 2 | 3 | 4;
-          raise.push(`${e.id} E${e.level} to E${to}${e.required !== undefined && to <= e.required ? ' (required)' : ''}: ${shortfall(e.id, e, e.level, to)}`);
+          const action = e.verdict === 'unproven' && e.level === 1 && to === 2 ? unprovenStatusAction(e) : shortfall(e.id, e, e.level, to);
+          raise.push(`${e.id} E${e.level} to E${to}${e.required !== undefined && to <= e.required ? ' (required)' : ''}: ${action}`);
         }
         if (e.verdict === 'insufficient') {
           const action = shortfall(e.id, e, e.level ?? 0, e.required ?? DEFAULT_MIN_LEVEL);
           next.push(`${e.id} (insufficient, ${formatLevel(e.level ?? 0, e.required ?? 0)}): ${quoteData(e.text)} — ${action}. The tests alone are not enough for this criterion.`);
           todo.push({ issue: p.proof.issue, id: e.id, verdict: e.verdict, text: e.text, action, tag: `[okproof:${e.id}]` });
         } else if (e.verdict !== 'met') {
-          const weakNames = (e.weak && e.weak.length > 0 ? e.weak : e.tests.map((t) => t.title)).map((t) => quoteData(t)).join(', ');
           const why =
             e.verdict === 'failed'
-              ? 'a tagged test failed; fix the code (not the criterion) and re-run'
+              ? failedStatusAction(e)
               : e.verdict === 'flaky'
                 ? 'its tests passed only on a retry; fix the flaky test (or quarantine it with an owner and expiry)'
                 : e.verdict === 'wrong-build'
@@ -391,7 +414,7 @@ const okproof_status: ToolDefinition = {
                 : e.verdict === 'partial'
                   ? 'the test run looks incomplete (missing testcases or an abort marker); re-run the whole suite'
               : e.verdict === 'unproven'
-                ? `add a real assertion to ${weakNames}: it passed but asserted nothing, and silence is not proof`
+                ? unprovenStatusAction(e)
                 : 'no passing test claims it; write one and tag its title';
           next.push(`${e.id} (${e.verdict}): ${quoteData(e.text)} — ${why}. Tag: [okproof:${e.id}]`);
           todo.push({ issue: p.proof.issue, id: e.id, verdict: e.verdict, text: e.text, action: why, tag: `[okproof:${e.id}]` });
@@ -657,8 +680,8 @@ const okproof_verify_findings: ToolDefinition = {
   name: 'okproof_verify_findings',
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   description:
-    'Check review findings (machine or human) against the code with no model: confirmed (the quoted code is still there and the repro still fails), fixed, false-positive-suspect (the quoted code never existed), outside-scope (not in the PR diff) or unverified. ' +
-    'Call it on a review before acting on the review, to separate real findings from invented ones.',
+    'Check review findings (machine or human) against the code with no model: confirmed (a matching quote without a repro, or a permitted repro that still fails), fixed, false-positive-suspect (the quoted code never existed), outside-scope (not in the PR diff) or unverified. ' +
+    'Inspect each reason before acting: a matching quote without a repro means the claim itself was not run. Repro commands require both server operator and caller opt-in.',
   inputSchema: FINDINGS_SCHEMA,
   async handler(args, ctx) {
     try {

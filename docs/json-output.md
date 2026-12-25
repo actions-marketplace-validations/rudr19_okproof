@@ -1,9 +1,8 @@
 # JSON output
 
-`okproof check`, `gate`, `lint`, `explain`, `suggest`, `matrix` and `doctor` print one JSON document on stdout with `--json`. Notes, warnings and lint lines go to stderr. Every document has `"schemaVersion": 1` and `"command"`. Within a schema version fields are only added, never renamed or removed.
+`okproof check`, `gate`, `lint`, `explain`, `suggest`, `matrix` and `doctor` print one JSON document on stdout with `--json` when evaluation completes, including findings or read problems that exit 1. Failures that prevent evaluation from completing can exit 2 with stderr and no document. Diagnostics may also appear on stderr. Every document has `"schemaVersion": 1` and `"command"`. Within a schema version fields are only added, never renamed or removed.
 
-When piping output to another tool, read stdout through EOF before parsing the JSON, and check the CLI exit code separately.
-A command that reports findings can return exit 1 and still provide a complete JSON document.
+Check the CLI exit code separately and read stdout through EOF before parsing JSON.
 
 ## check
 
@@ -14,6 +13,8 @@ A command that reports findings can return exit 1 and still provide a complete J
 ## gate
 
 `{ schemaVersion, command: "gate", ok, problems, notes, warnings, dirs: [{ dir, ok, problems, notes, ledgers? }] }`
+
+The `warnings` array includes an already-detected incomplete results warning (for example, fewer testcases than an explicit baseline); the same warning remains on stderr. It is advisory when every criterion still has qualifying evidence. An ordinary passing gate does not attest that every expected shard arrived.
 
 `ledgers` (only with `--results`): `[{ issue, title, proven, criteria: [{ id, text, verdict, level?, required?, tests }] }]`. `verdict` is one of the eight verdicts: `met`, `failed`, `flaky`, `unproven`, `untested`, `insufficient`, `partial` (the results file lost tests, see `--baseline`) and `wrong-build` (the tests ran against a different commit or URL than expected). The ledger files okproof writes (`ledger-<issue>.json`) carry `"schemaVersion": 1`; a ledger without the field (older okproof) is accepted, any other value is refused ("upgrade okproof"). Every ledger read from disk is validated first: an invalid one (wrong shape, unknown verdict, level outside 0 to 4, or `proven` disagreeing with its entries) is a gate problem naming the file, never a pass. With several proof folders, top-level `problems` are prefixed with `[dir]`. Exit code: 0 ok, 1 not proven, 2 usage or read error (no document).
 

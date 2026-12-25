@@ -45,19 +45,123 @@ A test claims a criterion by carrying `[okproof:<id>]` in the title the runner r
 
 | Stack | How to tag and export |
 | --- | --- |
+| Native Node test runner | Tag the leaf `node:test` title and run `node --test --test-reporter=junit --test-reporter-destination=junit.xml`. See [native Node JUnit recipe](recipes/node-junit.md) for strict source lint, CI, and local reports. |
+| Mocha | Tag the leaf `it` title and use the built-in `xunit` reporter. See [native Mocha xUnit recipe](recipes/mocha-xunit.md) for strict source lint and CI. |
+| Robot Framework | Use native `robot --xunit` results and exact reported test names. See [native Robot xUnit recipe](recipes/robot-xunit.md) for mapping and assertion limits. |
+| Lua/Busted | Use the built-in JUnit reporter and exact reported test names. See [native Busted JUnit recipe](recipes/busted-junit.md) for mapping and assertion limits. |
+| Bats (Bash) | Tag the `@test` title and export native TAP or JUnit. See [Bats native TAP and JUnit](#bats-native-tap-and-junit) for compatibility and strict limits. |
 | pytest | The tag must be in the test id. Use `@pytest.mark.parametrize("x", [...], ids=["case a [okproof:1.1]", ...])`, or a function name with the tag in a `pytest.param(..., id="... [okproof:1.1]")`. A tag only in a docstring or comment is not in the JUnit name. Or mark the test `@pytest.mark.okproof("1.1")` and record it with a conftest fixture (see [other ways to attach](other-ways-to-attach.md)). Set `junit_family=xunit1` (in `pytest.ini`) so `classname` and `file` are written. |
-| Go | `gotestsum --junitfile junit.xml ./...` and `t.Run("works [okproof:1.1]", ...)`; subtests report as `Test/works_[okproof:1.1]` and still carry the tag. |
-| JUnit 5 (Java, Kotlin) | `@DisplayName("signs in [okproof:1.1]")` (the Surefire report shows the display name; enable `reportNameFormat` or use the Gradle JUnit XML). Kotlin may name the method in backticks. |
+| Go | `gotestsum --junitfile junit.xml ./...` and `t.Run("equal_tokens[okproof:1.1]", ...)`; subtests report as `Test/equal_tokens[okproof:1.1]`. See the naming note below for strict source lint. |
+| JUnit 5 (Java, Kotlin) | `@DisplayName("formats bytes [okproof:1.1]")` may carry the criterion when the producer puts the display name in the testcase name; inspect the generated XML. Configure the reporter as needed (for example Surefire `reportNameFormat` or Gradle JUnit XML). Kotlin may name the method in backticks. See [JUnit Platform Console legacy XML](#junit-platform-console-legacy-xml) for method-name reports. |
 | .NET | `dotnet test --logger "junit;LogFilePath=junit.xml"` (the JUnit logger package) or convert a `.trx` file with a JUnit converter first. `[Fact(DisplayName = "signs in [okproof:1.1]")]`. |
 | RSpec | `rspec --format RspecJunitFormatter --out junit.xml` (the `rspec_junit_formatter` gem); put the tag in the `it "..."` string. |
 | Cypress | `--reporter junit --reporter-options mochaFile=results/junit-[hash].xml`, then `--results 'results/*.xml'`. A single `mochaFile=junit.xml` is overwritten by each spec. |
 | Playwright | Shards write one file each; ingest them with a glob. The okproof reporter counts `expect` steps. |
 
+**Go JUnit with source lint.** Go replaces spaces with underscores in subtest names. A spaced title may still claim the criterion, but the reported name may not match lint’s source title. Use underscores in the source title without a space before the tag, as above. Go JUnit from gotestsum 1.12.3 has no assertion count; `okproof gate --results junit.xml --strict-assertions --lint --tests path/to/token_test.go` can supply static evidence, not a runtime assertion count, when the source match is eligible. A criterion relying only on unknown counts without eligible lint remains unproven in strict mode.
+
 `okproof lint` scans JavaScript, TypeScript, Python, Go, Java, Kotlin and C# test files (`*.test.*`, `*.spec.*`, `*.e2e.*`, Cypress `*.cy.*`, files under `__tests__/`, and the Python, Go, Java, Kotlin and C# conventions). It also reads Ruby (RSpec `*_spec.rb`, `*_test.rb`), PHP (PHPUnit and Pest `*Test.php`) and Rust (`tests/*.rs`, `*_test.rs`; name a `src/` file with `--tests` for unit tests) and flags a test with no assertion or only constant ones (`expect(true).to eq(true)`, `$this->assertTrue(true)`, `assert!(true)`). In Ruby the tag goes in the `it` string; in PHP in the docblock, a comment or the Pest `it('...')` title; in Rust in a comment above the `#[test]` function (a Rust test name cannot carry a tag, so attach it with the mapping file). For Java, Kotlin and C# the tag normally sits in an annotation or attribute; lint judges the next method body. A method with no block body (an abstract method, a Kotlin or C# expression body) is not judged. Assertion words it recognises: `assertEquals`, `assertThat`, `Assert.`, `Assertions.`, `.Should()` and the other assertion words listed above.
+
+### Bats native TAP and JUnit
+
+With Bats 1.12.0 and okproof 0.5.0, the native TAP and JUnit formatters
+preserve tagged test titles. With Bats and Node installed, in an empty
+project run `npm init -y`, `npm install --save-dev --save-exact okproof@0.5.0`,
+and `mkdir -p .okproof test`. Save these files:
+
+```markdown
+<!-- .okproof/75.md -->
+## #75 Text formatting
+- [ ] {#lines} Two lines can be counted.
+- [ ] {#case} A lowercase token can be uppercased.
+```
+
+```bash
+# test/lines.bats
+@test "counts two lines [okproof:75.lines]" {
+  run bash -c 'printf "blue\nred\n" | wc -l'
+  [ "$status" -eq 0 ]
+  [ "$output" -eq 2 ]
+}
+```
+
+```bash
+# test/case.bats
+@test "uppercases a token [okproof:75.case]" {
+  run bash -c 'printf blue | tr a-z A-Z'
+  [ "$status" -eq 0 ]
+  [ "$output" = BLUE ]
+}
+```
+
+Run either native formatter and gate its own report (do not merge the
+two reports of the same run):
+
+```bash
+bats --formatter tap test/lines.bats test/case.bats > results.tap
+npx okproof gate --results results.tap --require-issues 75
+bats --formatter junit test/lines.bats test/case.bats > junit.xml
+npx okproof gate --results junit.xml --require-issues 75
+```
+
+The complete compatibility-mode gate should exit 0 with 2/2 criteria met.
+Run either formatter with only `test/lines.bats` for an omitted-test
+control: the gate exits 1 with `75.case` untested. Temporarily change
+`BLUE` to `RED` in the second test and run both; the runner and gate exit 1
+with `75.case` failed. Run the gate separately after a failed test and
+preserve the runner's exit status in CI. Restore the assertion afterwards.
+
+The native formats don't report assertion counts, and okproof
+does not support Bash/Bats source scanning. With
+`--strict-assertions` the passing native reports leave those criteria
+unproven (E1) even when `--lint --tests 'test/*.bats'` is supplied.
+The compatibility result is E2, not strict assertion evidence; do not
+relax a project's strict policy to make this example green. See
+[assertion evidence](assertion-proof.md).
+
+### JUnit Platform Console legacy XML
+
+With JUnit Platform Console 1.11.4, the legacy XML reporter can put a Java
+method name, such as `<testcase name="formatBytes()"`, in the runtime test
+record while putting the tagged `@DisplayName("formats bytes [okproof:81.format]")`
+in `system-out`. A tag in report logs does not claim a criterion. Check the
+actual testcase name in the XML rather than relying on the source annotation
+or the console's output.
+
+If the reported titles are unique across the results you are evaluating,
+you can attach those exact names with a [mapping file](other-ways-to-attach.md).
+For example, in `.okproof/mapping.json`:
+
+```json
+{
+  "81.format": ["formatBytes()"],
+  "81.parse": ["parseBytes()"]
+}
+```
+
+A mapping attaches a criterion to the reported test; it does not measure
+assertions. Avoid ambiguous names, and do not guess a source file that the
+report did not identify. The legacy report may omit assertion counts altogether.
+Inspect the source lint and current report separately:
+
+```bash
+npx okproof lint --tests src/ --json
+npx okproof gate --results TEST-junit-jupiter.xml --strict-assertions --lint --tests src/
+npx okproof explain 81.parse --results TEST-junit-jupiter.xml --strict-assertions --lint --tests src/
+```
+
+Source lint may find an assertion in a tagged display-name test but be unable
+to associate that finding with the reported method-name identity. An unknown
+assertion count then remains unproven in strict mode, even when the source
+assertion is present. Check how the reporter names the testcase and use a
+supported report that retains a matching source/runtime test identity or records
+qualifying assertion counts. Do not infer assertion counts from a criterion tag alone.
+Keep strict assertions enabled; do not treat the mapping or a compatibility-mode
+pass as proof of runtime assertions. See [how source lint matches results](assertion-proof.md).
 
 ### Limits worth knowing
 
-- The Playwright reporter counts `expect` steps only. Assertions made with `node:assert` or chai inside a Playwright test are not steps, so such a test reports 0 assertions (it can be unproven with strict assertions). Passes cannot be counted from them; use `expect`, or let lint find the assertion.
+- The okproof Playwright reporter counts `expect` steps only. Assertions made with `node:assert` or chai inside a Playwright test are not counted; when no `expect` steps ran, the reporter records 0. A recorded zero makes the test weak even without strict assertions; source lint cannot raise a recorded zero. Use Playwright's `expect` or an assertion-aware reporter that measures the actual assertions. A missing assertion count (not zero) can instead be supplemented by explicit source lint (`--lint`), subject to the configured policy.
 - Relevance matching (lint, `suggest`) stems English words only. Criteria and test names in other languages get weaker relevance signals.
 - `okproof suggest` is advisory. It never edits a test.
 

@@ -1,7 +1,8 @@
 // okproof suggest: for each criterion no test claims, rank the existing, untagged
 // tests whose names share the most key words with it. Advisory only: it prints
 // candidate tags and never edits a test. English-only stemming (see relevance.ts).
-import { resolve } from 'node:path';
+import { isAbsolute, relative, resolve, sep, win32 } from 'node:path';
+import { existingLocalRealpath } from './git-util.js';
 import { claimedCriteria } from './proof.js';
 import { bodyWords, criterionKeywords, detectLang, missingKeywords, stripTags } from './relevance.js';
 import { discoverTestFiles, lintTests, readCapped } from './lint.js';
@@ -34,6 +35,35 @@ export interface TestName {
 }
 
 const MAX_CANDIDATES_SCANNED = 20_000;
+
+// Match the complete file and exact title; resolve verified local aliases into
+// the checkout, but never infer identity from a basename or a title alone.
+function candidateKey(t: TestName, cwd: string, physicalCwd: string | undefined, paths: Map<string, string>): string | undefined {
+  if (t.file === undefined || t.file.trim() === '' || /^(?:\\\\|\/\/)/.test(t.file) || (win32.isAbsolute(t.file) && !isAbsolute(t.file))) return undefined;
+  const abs = resolve(cwd, t.file);
+  let file = paths.get(abs);
+  if (file === undefined) {
+    file = abs;
+    if (physicalCwd !== undefined) {
+      const physical = existingLocalRealpath(abs, cwd);
+      if (physical !== undefined) {
+        const name = relative(physicalCwd, physical);
+        if (name && name !== '..' && !name.startsWith(`..${sep}`) && !isAbsolute(name)) file = physical;
+      }
+    }
+    paths.set(abs, file);
+  }
+  return JSON.stringify([file, t.title]);
+}
+
+function uniqueCandidateIndices(tests: TestName[], keyOf: (t: TestName) => string | undefined): Map<string, number | undefined> {
+  const indices = new Map<string, number | undefined>();
+  tests.forEach((t, i) => {
+    const key = keyOf(t);
+    if (key !== undefined) indices.set(key, indices.has(key) ? undefined : i);
+  });
+  return indices;
+}
 
 export function testName(title: string, file?: string, line?: number): TestName {
   return { title, ...(file !== undefined ? { file } : {}), ...(line !== undefined ? { line } : {}), words: bodyWords('', [title]) };
@@ -129,17 +159,25 @@ export async function suggestTests(o: SuggestOptions): Promise<SuggestResult> {
   const notes: string[] = [];
   const claimed = new Set<string>();
   const names: TestName[] = [];
+  const coalescible = new Set<number>();
   if (o.results && o.results.length > 0) {
     const loaded = await loadResults(splitResultsSpec(o.results), { format: o.format, cwd });
     for (const out of loaded.outcomes as TestOutcome[]) {
       const ids = claimedCriteria(out.title);
       for (const id of ids) claimed.add(id);
-      if (ids.length === 0 && out.title !== '') names.push(testName(out.title, out.file));
+      if (ids.length === 0 && out.title !== '') {
+        // Leave observed retry cases separate. Existing report-to-report
+        // merging is unchanged; this only replaces a source locator for
+        // an unambiguous loaded candidate.
+        if (out.status !== 'flaky' && (out.retryHistory?.length ?? 0) <= 1) coalescible.add(names.length);
+        names.push(testName(out.title, out.file));
+      }
     }
   }
   const { files, notes: scanNotes } = await discoverTestFiles(cwd, o.tests);
   notes.push(...scanNotes);
   const seen = new Set(names.map((n) => n.title));
+  const sourceNames: TestName[] = [];
   for (const f of files) {
     let src: string | undefined;
     try {
@@ -151,9 +189,23 @@ export async function suggestTests(o: SuggestOptions): Promise<SuggestResult> {
     const rel = f.startsWith(cwd) ? f.slice(cwd.length + 1).split('\\').join('/') : f;
     for (const t of scanTestNames(src, rel)) {
       if (t.title.includes('[okproof:')) continue;
-      if (!seen.has(t.title) || t.file !== undefined) names.push(t);
+      if (!seen.has(t.title) || t.file !== undefined) sourceNames.push(t);
     }
   }
+  // Coalesce one native observation with one source locator before ranking
+  // and taking the candidate limit. Keep native position/order, but prefer
+  // source file and line. Ambiguous rows on either side remain separate.
+  const paths = new Map<string, string>();
+  const physicalCwd = existingLocalRealpath(cwd, cwd);
+  const keyOf = (t: TestName) => candidateKey(t, cwd, physicalCwd, paths);
+  const nativeIndices = uniqueCandidateIndices(names, keyOf);
+  const sourceIndices = uniqueCandidateIndices(sourceNames, keyOf);
+  sourceNames.forEach((t, i) => {
+    const key = keyOf(t);
+    const native = key === undefined ? undefined : nativeIndices.get(key);
+    if (key !== undefined && native !== undefined && coalescible.has(native) && sourceIndices.get(key) === i) names[native] = t;
+    else names.push(t);
+  });
   const suggestions: Suggestion[] = [];
   for (const dir of o.dirs) {
     const lint = await lintTests({ dir: cwd, tests: o.tests, proofDir: resolve(cwd, dir) });

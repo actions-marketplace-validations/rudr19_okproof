@@ -26,8 +26,12 @@ This repo checks work against acceptance criteria in \`.okproof/<issue>.md\`.
 1. Read \`.okproof/<issue>.md\` before you start. Each criterion has an id such as \`142.1\`.
 2. Tag every test that covers a criterion with \`[okproof:<id>]\` in its title, for example
    \`test('member changes the theme [okproof:142.1]', ...)\`.
-3. Run the tests, then \`${npx} ingest <results>\` (JUnit XML or CTRF JSON) and
-   \`${npx} gate\` (or call the MCP tool \`okproof_status\`). Keep working until it says proven.
+3. Run the tests to a fresh JUnit XML or CTRF JSON report, then \`${npx} gate --results <results>\`.
+   For read-only MCP status, call \`okproof_status\` with \`{"results": "results.xml"}\` (replace the path with one current report).
+   Add \`"json": true\` if the installed tool schema offers \`json\`; otherwise read the text response.
+   Re-run the tests and evaluate the new report after each fix; keep working until the current gate reports proven.
+   Keep the project's strict assertion and other evidence settings; local status is not CI approval.
+   Use \`${npx} ingest <results>\` only when you need a persisted ledger for a local HTML report, the Claude Code Stop hook, or another ledger-dependent workflow.
 4. Never edit or remove existing criteria without telling the user exactly what you changed and why.
 5. Add a real assertion to every tagged test. Untested, flaky and assertion-less tests never count.
 `;
@@ -68,7 +72,8 @@ export const HOOK_PROTECT_SCRIPT = '.claude/hooks/okproof-protect.mjs';
 
 // Pins copied from this repo's own workflows (see .github/workflows/ci.yml).
 const CHECKOUT = 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1';
-const SETUP_NODE = 'actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0';
+const SETUP_NODE = 'actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0';
+const SETUP_PYTHON = 'actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0';
 // Same pins as .github/workflows/release.yml (upload-artifact v4.6.2, download-artifact v4.3.0).
 const UPLOAD_ARTIFACT = 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2';
 const DOWNLOAD_ARTIFACT = 'actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0';
@@ -217,7 +222,18 @@ function runnerSteps(runner: Runner): { setup: string; results: string } {
       break;
     case 'pytest':
       results = 'junit.xml';
-      setup = `      # Set up Python and install your dependencies here (for example actions/setup-python).
+      setup = `      - uses: ${SETUP_PYTHON}
+        with:
+          python-version: '3.12'
+      # Review the Python version and dependency install step for your project's locked environment.
+      - name: Install Python dependencies
+        run: |
+          python -m pip install pytest
+          if test -f requirements.txt; then
+            python -m pip install -r requirements.txt
+          fi
+      # Put [okproof:<id>] in a parameterized case id, or opt in to the okproof_pytest marker adapter.
+      # See https://github.com/okproof/okproof/blob/main/docs/other-ways-to-attach.md
       - name: Run tests (JUnit)
         run: python -m pytest --junitxml=junit.xml`;
       break;
@@ -598,7 +614,7 @@ async function planHooks(cwd: string): Promise<HookPlan> {
 
 async function applyHooks(t: Tracker, cwd: string, plan: HookPlan, yes: boolean): Promise<void> {
   for (const script of plan.foreign) {
-    t.skipped.push(`${script} (exists with different content than okproof's script; kept as it is and no settings entry was added for it. Review it, or delete it and re-run to install okproof's)`);
+    t.skipped.push(`${script} (exists with different content than okproof's script; kept as it is and no settings entry was added for it. Review and preserve your script before resolving the conflict and re-running)`);
   }
   if (plan.additions.length === 0) {
     if (plan.foreign.length === 0) t.skipped.push(`${HOOK_SETTINGS} (okproof hooks already present)`);
@@ -662,22 +678,34 @@ export async function runInit(opts: InitOptions): Promise<InitResult> {
     lines.push("       ['okproof/playwright', { github: false, resultsFile: process.env.OKPROOF_PLAYWRIGHT_RESULTS_FILE }]");
     lines.push(`     Run locally (POSIX): OKPROOF_PLAYWRIGHT_RESULTS_FILE=${PLAYWRIGHT_RESULTS} npx playwright test`);
     lines.push(`     Gate those results: npx okproof gate --results ${PLAYWRIGHT_RESULTS} --strict-assertions`);
+  } else if (runner === 'ctrf') {
+    lines.push('  4. Run your tests with a CTRF reporter that writes ctrf-report.json.');
+    lines.push('     Gate those fresh results: npx okproof gate --results ctrf-report.json --strict-assertions');
+    lines.push('     If the reporter omits assertion counts, use an assertion-aware reporter or add --lint for supported test source; a recorded zero cannot be upgraded.');
+    lines.push('     To persist a local ledger for a report or Stop hook: npx okproof ingest ctrf-report.json --strict-assertions (add --lint when needed as above).');
   } else {
-    lines.push('  4. Run your tests with a JUnit reporter, then: npx okproof ingest junit.xml && npx okproof gate');
+    lines.push('  4. Run your tests with a JUnit reporter, then: npx okproof gate --results junit.xml --strict-assertions --strict-relevance --lint');
+    lines.push("     These flags match the Action's default assertion and relevance settings (with source lint); an unknown count needs qualifying source-lint evidence. Local status is not CI approval.");
+    lines.push('     Use npx okproof ingest junit.xml --strict-assertions --strict-relevance --lint only when a local ledger is needed (e.g. a report or the Stop hook).');
   }
-  if (!opts.workflow) lines.push('  5. Add CI with: npx okproof init --workflow --runner <runner>');
+  if (!opts.workflow) lines.push(`  5. Add CI with: npx okproof init --issue=${id} --workflow --runner=${runner}`);
   else if (opts.split) lines.push('  5. Commit the two files in .github/workflows/ (okproof-tests.yml, okproof-gate.yml) to the default branch and make the "okproof" check required. See docs/fork-pull-requests.md.');
   else lines.push('  5. Commit .github/workflows/okproof.yml and make the "prove" job a required check.');
   if (opts.hooks && hookPlan) {
     const installed = hookPlan.additions.length === 0 || !hookPlan.settingsExists || opts.yes === true;
     if (hookPlan.foreign.length > 0) {
-      lines.push(`  Hooks: WARNING ${hookPlan.foreign.join(' and ')} already exist with other content than okproof's, so okproof kept them and did not add a settings entry for them. Review or delete them, then re-run init --hooks.`);
+      lines.push(`  Hooks: WARNING ${hookPlan.foreign.join(' and ')} already exist with other content than okproof's, so okproof kept them and did not add a settings entry for them. Review and preserve your scripts before resolving the conflicts and re-running init --hooks.`);
     }
-    if (installed && hookPlan.foreign.length < 2) {
-      lines.push('  Hooks: the Stop hook blocks the agent from finishing while okproof gate fails; the PreToolUse hook blocks edits under .okproof/.');
-      lines.push(`  To remove them: delete ${HOOK_STOP_SCRIPT} and ${HOOK_PROTECT_SCRIPT}, then delete the two entries in ${HOOK_SETTINGS} whose command names those scripts (hooks.Stop and hooks.PreToolUse). Limits: ${HOOKS_DOC}`);
+    if (!installed) {
+      lines.push(`  Hooks: not installed yet. Re-run with --yes to apply the proposed settings changes to the existing ${HOOK_SETTINGS}.`);
+    } else if (hookPlan.foreign.length === 2) {
+      lines.push(`  Hooks: setup blocked by script conflicts. Neither script was installed by okproof; --yes does not resolve these conflicts. See ${HOOKS_DOC}`);
+    } else if (hookPlan.foreign.length === 1) {
+      const managed = hookPlan.foreign.includes(HOOK_STOP_SCRIPT) ? 'PreToolUse' : 'Stop';
+      lines.push(`  Hooks: partial setup. Managed hook: ${managed}. Leave user-owned scripts and settings intact. See ${HOOKS_DOC} for limits and removal guidance.`);
     } else {
-      lines.push(`  Hooks: not installed yet. Re-run with --yes to add them to the existing ${HOOK_SETTINGS}.`);
+      lines.push('  Hooks: the Stop hook can block the agent from finishing while okproof gate fails; the PreToolUse hook can block edits under .okproof/.');
+      lines.push(`  To remove them: delete ${HOOK_STOP_SCRIPT} and ${HOOK_PROTECT_SCRIPT} if they are still okproof-owned, then remove only their okproof settings entries in ${HOOK_SETTINGS} (hooks.Stop and hooks.PreToolUse). Limits: ${HOOKS_DOC}`);
     }
   }
   lines.push('  Tip: protect .okproof/ (the proof files and quarantine.json) with CODEOWNERS (for example "/.okproof/ @your-team") so criteria cannot change without review.');

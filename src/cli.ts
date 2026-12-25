@@ -37,6 +37,7 @@ import { errorMessage } from './errors.js';
 import { safeWriteFile } from './safe-write.js';
 import { readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
+import { parseArgs } from 'node:util';
 import type { Writable } from 'node:stream';
 import { parseProof, compareToIssueBody, splitStableId } from './proof.js';
 import { FILE_SOURCES, githubSource } from './issue-sources.js';
@@ -47,9 +48,10 @@ import { runIngest } from './ingest-run.js';
 import { runExplain } from './explain.js';
 import { renderSuggestions, suggestTests } from './suggest.js';
 import { parseTagScope, type TagScope } from './tag-scope.js';
-import { proofDirs, takeValues } from './args.js';
+import { proofDirs, requireScalarValue, takeValues } from './args.js';
 import { completeHelp } from './cli-usage.js';
-import { parseIssueList } from './gate.js';
+import { parseIssueList, parseRequiredIssueList } from './gate.js';
+import { parseCommits } from './build-identity.js';
 // The verifier, the browser driver, the MCP server and the less used commands are loaded when their command runs,
 // so `gate`, `ingest` and the agent hooks do not pay for them on every call.
 import type { Effort } from './verify/model.js';
@@ -128,54 +130,61 @@ let jsonFlag = false;
 let allowQuarantined = process.env.OKPROOF_ALLOW_QUARANTINED === '1';
 let checksFlag = process.env.OKPROOF_CHECKS === '1';
 let tagScopeFlag: string | undefined = process.env.OKPROOF_TAG_SCOPE || undefined;
-// Standalone export and lint validate their own arguments before doing any I/O.
-const commandOwnsArgs = argv[0] === 'export' || argv[0] === 'lint';
+// Standalone export, lint and doctor validate their own arguments before doing any I/O.
+const commandOwnsArgs = argv[0] === 'export' || argv[0] === 'lint' || argv[0] === 'doctor';
 const args: string[] = commandOwnsArgs ? [...argv] : [];
 let commandArg = 0;
 let requireIssuesFlag: string | undefined = process.env.OKPROOF_REQUIRE_ISSUES || undefined;
-for (let i = 0; !commandOwnsArgs && i < argv.length; i++) {
-  // For ingest only: gate parses its own --require-issues.
-  if (argv[0] === 'ingest' && argv[i] === '--require-issues') requireIssuesFlag = argv[++i];
-  else if (argv[0] === 'ingest' && argv[i].startsWith('--require-issues=')) requireIssuesFlag = argv[i].slice('--require-issues='.length);
-  else if (argv[i] === '--strict-assertions') strictAssertions = true;
-  else if (argv[i] === '--strict-relevance') strictRelevance = true;
-  else if (argv[i] === '--max-claims' || argv[i].startsWith('--max-claims=')) {
-    const raw = argv[i] === '--max-claims' ? argv[++i] : argv[i].slice('--max-claims='.length);
-    if (raw === undefined || !/^[1-9]\d{0,5}$/.test(raw)) {
-      console.error(`--max-claims needs a positive whole number. ${USAGE}`);
-      await exitAfterOutput(2);
+try {
+  for (let i = 0; !commandOwnsArgs && i < argv.length; i++) {
+    const a = argv[i]!;
+    const scalar = (flag: string): string => requireScalarValue(flag, a === flag ? argv[++i] : a.slice(flag.length + 1), a === flag);
+    // For ingest only: gate parses its own --require-issues.
+    if (argv[0] === 'ingest' && (a === '--require-issues' || a.startsWith('--require-issues='))) {
+      const value = scalar('--require-issues');
+      parseRequiredIssueList(value);
+      requireIssuesFlag = value;
     }
-    maxClaims = Number(raw);
+    else if (argv[i] === '--strict-assertions') strictAssertions = true;
+    else if (argv[i] === '--strict-relevance') strictRelevance = true;
+    else if (argv[i] === '--max-claims' || argv[i].startsWith('--max-claims=')) {
+      const raw = argv[i] === '--max-claims' ? argv[++i] : argv[i].slice('--max-claims='.length);
+      if (raw === undefined || !/^[1-9]\d{0,5}$/.test(raw)) {
+        console.error(`--max-claims needs a positive whole number. ${USAGE}`);
+        await exitAfterOutput(2);
+      }
+      maxClaims = Number(raw);
+    }
+    else if (argv[i] === '--lint') {
+      // A following word that is not a flag is the test path or glob. Put the proof folder before --lint, or write --lint=<path>.
+      const nxt = argv[i + 1];
+      lintFlag = nxt !== undefined && !nxt.startsWith('-') ? argv[++i] : true;
+    } else if (argv[i].startsWith('--lint=')) lintFlag = argv[i].slice('--lint='.length) || true;
+    else if (a === '--min-level' || a.startsWith('--min-level=')) minLevelFlag = scalar('--min-level');
+    else if (argv[i] === '--proof-matches-base') proofMatchesBase = true;
+    // verify, verify-findings and brief-check parse their own --json.
+    else if (argv[i] === '--json' && JSON_COMMANDS.has(argv[0] ?? 'check')) jsonFlag = true;
+    else if (argv[i] === '--allow-quarantined') allowQuarantined = true;
+    else if (argv[i] === '--checks') checksFlag = true;
+    else if (a === '--tag-scope' || a.startsWith('--tag-scope=')) tagScopeFlag = scalar('--tag-scope');
+    // Build identity and completeness (see build-identity.ts): flags set the env the library reads.
+    else if (a === '--expect-commit' || a.startsWith('--expect-commit=')) {
+      const value = scalar('--expect-commit');
+      if (value.trim().toLowerCase() !== 'off' && parseCommits(value).length === 0) throw new Error('--expect-commit needs at least one commit.');
+      process.env.OKPROOF_EXPECT_COMMIT = value;
+    }
+    else if (a === '--expect-url' || a.startsWith('--expect-url=')) process.env.OKPROOF_EXPECT_URL = scalar('--expect-url');
+    else if (a === '--baseline' || a.startsWith('--baseline=')) process.env.OKPROOF_BASELINE = scalar('--baseline');
+    else if (a === '--tests' || a.startsWith('--tests=')) tests = scalar('--tests');
+    else if (a === '--format' || a.startsWith('--format=')) format = scalar('--format');
+    else {
+      if (args.length === 0) commandArg = i;
+      args.push(argv[i]);
+    }
   }
-  else if (argv[i] === '--lint') {
-    // A following word that is not a flag is the test path or glob. Put the proof folder before --lint, or write --lint=<path>.
-    const nxt = argv[i + 1];
-    lintFlag = nxt !== undefined && !nxt.startsWith('-') ? argv[++i] : true;
-  } else if (argv[i].startsWith('--lint=')) lintFlag = argv[i].slice('--lint='.length) || true;
-  else if (argv[i] === '--min-level') minLevelFlag = argv[++i];
-  else if (argv[i].startsWith('--min-level=')) minLevelFlag = argv[i].slice('--min-level='.length);
-  else if (argv[i] === '--proof-matches-base') proofMatchesBase = true;
-  // verify, verify-findings and brief-check parse their own --json.
-  else if (argv[i] === '--json' && JSON_COMMANDS.has(argv[0] ?? 'check')) jsonFlag = true;
-  else if (argv[i] === '--allow-quarantined') allowQuarantined = true;
-  else if (argv[i] === '--checks') checksFlag = true;
-  else if (argv[i] === '--tag-scope') tagScopeFlag = argv[++i];
-  else if (argv[i].startsWith('--tag-scope=')) tagScopeFlag = argv[i].slice('--tag-scope='.length);
-  // Build identity and completeness (see build-identity.ts): flags set the env the library reads.
-  else if (argv[i] === '--expect-commit') process.env.OKPROOF_EXPECT_COMMIT = argv[++i] ?? '';
-  else if (argv[i].startsWith('--expect-commit=')) process.env.OKPROOF_EXPECT_COMMIT = argv[i].slice('--expect-commit='.length);
-  else if (argv[i] === '--expect-url') process.env.OKPROOF_EXPECT_URL = argv[++i] ?? '';
-  else if (argv[i].startsWith('--expect-url=')) process.env.OKPROOF_EXPECT_URL = argv[i].slice('--expect-url='.length);
-  else if (argv[i] === '--baseline') process.env.OKPROOF_BASELINE = argv[++i] ?? '';
-  else if (argv[i].startsWith('--baseline=')) process.env.OKPROOF_BASELINE = argv[i].slice('--baseline='.length);
-  else if (argv[i] === '--tests') tests = argv[++i];
-  else if (argv[i].startsWith('--tests=')) tests = argv[i].slice('--tests='.length);
-  else if (argv[i] === '--format') format = argv[++i];
-  else if (argv[i].startsWith('--format=')) format = argv[i].slice('--format='.length);
-  else {
-    if (args.length === 0) commandArg = i;
-    args.push(argv[i]);
-  }
+} catch (e) {
+  console.error(errorMessage(e));
+  await exitAfterOutput(2);
 }
 // The GitHub Action sets these once (scripts/action-options.mjs); a command-line flag wins.
 if (process.env.OKPROOF_STRICT_RELEVANCE === '1') strictRelevance = true;
@@ -241,6 +250,15 @@ async function runVerify(): Promise<number> {
   let auth: AuthOptions;
   let authB: AuthOptions | undefined;
   try {
+    // Check every explicit scalar occurrence before any authentication setup, even if a later flag repeats it.
+    const valued = new Set(['--dir', '--issue', '--url', '--max-steps', '--budget-tokens', '--timeout', '--wait-until', '--confirm', '--concurrency', '--model', '--effort', '--header', '--header-b', '--storage-state', '--storage-state-b', '--login']);
+    const list = args.slice(1);
+    for (let i = 0; i < list.length; i++) {
+      const a = list[i]!;
+      const eq = a.indexOf('=');
+      const flag = eq < 0 ? a : a.slice(0, eq);
+      if (valued.has(flag)) requireScalarValue(flag, eq < 0 ? list[++i] : a.slice(eq + 1), eq < 0);
+    }
     auth = authFlags(args.slice(1), str, collectHeaders);
     authB = authFlagsB(args.slice(1), str, collectHeaders);
     await prepareAuth(auth); // fail on a bad file or login script before anything else
@@ -563,7 +581,7 @@ async function runSync(): Promise<number> {
   for (const l of lines) console.log(l);
   for (const w of warnings) console.error(w);
   if (check && result.changed) {
-    console.error(`proof file is out of date with issue #${issue}; run okproof sync`);
+    console.error(`proof file is out of date with issue #${issue}; review changes, then rerun the same sync command without --check`);
     return 1;
   }
   return 0;
@@ -608,23 +626,36 @@ async function runInitCmd(): Promise<number> {
 }
 /** okproof doctor: read-only checks of CODEOWNERS, branch protection, .gitignore and workflows. */
 async function runDoctorCmd(): Promise<number> {
-  const f = flags(args.slice(1));
-  const str = (k: string): string | undefined => (typeof f.get(k) === 'string' ? (f.get(k) as string) : undefined);
-  let repo = str('repo');
-  if (repo === undefined && f.get('no-network') !== true) {
+  const { values } = parseArgs({
+    args: args.slice(1),
+    allowPositionals: false,
+    options: {
+      repo: { type: 'string' },
+      dir: { type: 'string' },
+      check: { type: 'string' },
+      'no-network': { type: 'boolean' },
+      json: { type: 'boolean' },
+    },
+  });
+  for (const key of ['repo', 'dir', 'check'] as const) {
+    const value = values[key];
+    if (value !== undefined && value.trim() === '') throw new Error(`--${key} needs a nonempty value.`);
+  }
+  let repo = values.repo;
+  if (repo === undefined && values['no-network'] !== true) {
     const r = spawnSync('git', ['remote', 'get-url', 'origin'], { encoding: 'utf8' });
     if (r.status === 0) repo = repoFromRemote(r.stdout);
   }
   const result = await runDoctor({
     cwd: process.cwd(),
-    dir: str('dir'),
-    check: str('check'),
-    repo: f.get('no-network') === true ? undefined : repo,
+    dir: values.dir,
+    check: values.check,
+    repo: values['no-network'] === true ? undefined : repo,
     token: process.env.GITHUB_TOKEN || process.env.GH_TOKEN,
     apiUrl: process.env.GITHUB_API_URL,
     browserPath: process.env.OKPROOF_CHROME,
   });
-  if (f.get('json') === true) console.log(JSON.stringify(doctorJson(result), null, 2));
+  if (values.json === true) console.log(JSON.stringify(doctorJson(result), null, 2));
   else for (const l of result.lines) console.log(l);
   return result.ok ? 0 : 1;
 }
@@ -656,11 +687,24 @@ async function main(): Promise<number> {
       return 2;
     }
     const bodyFile = value('issue-body');
-    if (f.get('issue-body') === true) {
+    if (f.has('issue-body') && !bodyFile) {
       console.error(`--issue-body needs a file holding the issue text. ${USAGE}`);
       return 2;
     }
-    const dirs = proofDirs(dirFlags.values, positional(dirFlags.rest, ['issue-body', 'issue'])[0]);
+    if (f.has('issue') && !value('issue')) {
+      console.error('--issue needs an issue number value.');
+      return 2;
+    }
+    if (f.has('issue') && bodyFile === undefined) {
+      console.error('--issue requires --issue-body.');
+      return 2;
+    }
+    const positions = positional(dirFlags.rest, ['issue-body', 'issue']);
+    if (positions.length > 1) {
+      console.error('Unexpected extra positional proof directory. Use repeated --dir flags to check several directories.');
+      return 2;
+    }
+    const dirs = proofDirs(dirFlags.values, positions[0]);
     const proofs = [];
     const doc: { schemaVersion: number; command: string; ok: boolean; dirs: unknown[]; drift?: unknown } = { schemaVersion: 1, command: 'check', ok: true, dirs: [] };
     const say = (line: string): void => {

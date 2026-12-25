@@ -25,13 +25,47 @@ published tarball is the one built, tested, and attested by CI.
    to update `v0` after publishing. The repository's default Actions permissions
    can stay read-only; the workflow grants each job the permissions it needs.
 
+## Release version decision (reviewed once per release)
+
+Keep the working branch's package version unchanged while integrating individual
+PRs. Group reviewed changes and decide the next release version from the
+changes since the last published stable release, not the number of merged PRs:
+
+| Classification | Next release |
+| --- | --- |
+| Compatible fixes only | 0.6.1, then 0.6.2 for the next fix batch |
+| New features or a breaking change before 1.0 | 0.7.0 |
+| Compatible fixes after 1.0 | Next patch version |
+| Compatible new functionality after 1.0 | Next minor version |
+| Breaking changes from 1.0 onward | Next major version |
+
+Classify the complete release delta during review. Changelog fragments are
+inputs, not a substitute for reviewing the public CLI, formats, API, Action
+inputs, and migration needs. Do not automatically infer compatibility from
+labels, filenames, or test results. Document breaking changes and migrations
+under the deprecation policy below. A mixed batch uses the highest applicable
+release classification.
+
+The package version is canonical stable `X.Y.Z` (no leading zeros), the
+GitHub release tag is exactly `vX.Y.Z`, and the release workflow rejects
+prerelease/build suffixes. The moving `v0` tag is not a package version. Only a published GitHub release
+with an explicit boolean false prerelease flag enters the publish job; an
+unknown or malformed flag is refused. Prerelease publishing would require a separately reviewed release policy.
+
+Until a release decision is approved, do not bump versions, assemble release
+notes, create a tag or publish. A branch named `release/<version>` is only
+a preparation branch, not evidence that the version exists on npm.
+
 ## Every release
 
-1. Pick the version (Semantic Versioning; the `v0` tag line only covers
-   `v0.x.y`).
+1. Approve the version classification above based on the reviewed delta and
+   recorded migration needs.
 2. On a release-preparation branch (`release/<version>`), bump `version` in `package.json` (and run
    `npm install --package-lock-only --ignore-scripts` so `package-lock.json`
-   matches). CI and CodeQL run on pushes to these branches before the PR is
+   matches). Synchronize the package metadata, launcher versions, MCP server
+   manifest, citation and changelog for the selected version; verify the existing
+   release-hygiene and version-sync tests. Keep advertised install instructions
+   tied to a registry-verified published version. CI and CodeQL run on pushes to these branches before the PR is
    opened. Publishing still requires a release tag on `main`; these branch
    filters do not configure protection rules or publish releases.
 3. On the release-preparation branch, run `node scripts/changelog.mjs --release`
@@ -90,6 +124,24 @@ gh attestation verify okproof-X.Y.Z.tgz --repo okproof/okproof
 git ls-remote --tags https://github.com/okproof/okproof v0 vX.Y.Z   # compares current v0 with the release tag
 ```
 
+### Update the public installation pin
+
+The site uses the reviewed stable version in `site/published-version.txt` for both
+its install command and its structured software-version metadata. A development
+version bump must not advance that marker. After the publish succeeds, confirm
+that `npm view okproof@X.Y.Z version dist.tarball` resolves the exact released
+version and run the first-proof quick start in a clean project using that exact
+package. Then update the marker, README installation pins (including the exact
+agent snippet), Docker pin and Action example version annotations in
+`docs/github-action.md` together through a reviewed follow-up on main. The
+generated `init --agents` guidance always uses its installed package version;
+the README copy remains on the reviewed published version until that follow-up.
+Do not relabel a concrete Action SHA as the new version unless it refers to that
+published release. Review the immutable SHA in `docs/workflows/split-trust.yml`
+separately. Check `node scripts/build-site.mjs` and verify the deployed homepage
+shows the same version in both places. The Pages build is offline and never
+queries npm.
+
 ## If something fails
 
 - **Tag/version mismatch.** Nothing was published. Delete the release and tag,
@@ -100,8 +152,15 @@ git ls-remote --tags https://github.com/okproof/okproof v0 vX.Y.Z   # compares c
   confirm the job is using a supported npm version. Do not add an npm token as a
   workaround. Once the cause is fixed and the version is still absent, re-run
   the failed job for the same release.
-- **Published, but `v0` did not move.** `move-major-tag` runs only after `publish` and
-  `release-assets` both succeed. Fix the failed job and re-run it; `move-major-tag` follows.
+- **Published, but `v0` did not move.** First verify the exact registry version, integrity and
+  provenance. If `publish` succeeded and only `release-assets` or `move-major-tag` failed,
+  rerun the failed downstream job while its verified artifacts remain available. If npm accepted
+  the version but the publish job failed, do not rerun publication or publish manually. Keep
+  `v0` on the previous verified release. Recover the exact tested tarball, matching SBOM and
+  attestation from the retained workflow artifacts for the verified publishing attempt,
+  using a separately reviewed recovery. If any original asset cannot be recovered and
+  verified, stop and prepare a reviewed patch release
+  through the normal workflow. Do not repoint `v0` to an unverified release.
 - **Rolling back `v0`.** Run the **Repoint major tag** workflow from the Actions tab with the
   release tag `v0` should point at (for example the previous release). It accepts only an existing `v0.X.Y`
   tag on main, and runs in the `npm` environment, so it needs the same approval as a publish.
@@ -135,6 +194,10 @@ supports trusted publishing.
 ## After the publish: the Docker pin
 
 `packaging/docker/Dockerfile` installs the published tarball and checks it against `OKPROOF_SHA512`. That hash can only be
-known once the version is on npm. After the publish, set it to the hex of `npm view okproof@<version> dist.integrity`
-(the command is in the Dockerfile header) in a small follow-up pull request. Until then CI builds the image against the
-latest published version.
+known once the version is on npm. During release preparation, keep both Docker
+arguments and the header examples on the reviewed published version recorded in
+`site/published-version.txt`. After publication and exact registry verification,
+update the Docker version and SHA-512 (hex from `npm view okproof@<version> dist.integrity`,
+using the command in the Dockerfile header) alongside the published marker in
+the reviewed follow-up. CI tests the current published image; an unpublished
+source version does not require inventing a registry hash.

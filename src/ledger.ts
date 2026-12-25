@@ -1,4 +1,5 @@
 import { errorMessage } from './errors.js';
+import { retryHistoryForStatus, type RetryAttempt } from './retry-history.js';
 import { claimedCriteria, type ProofFile } from './proof.js';
 import { applyRunAssessment, type BuildCheck, type RunAssessment } from './build-identity.js';
 import { renderDecision } from './decision.js';
@@ -38,6 +39,8 @@ export interface TestOutcome {
   evidence?: string;
   /** Assertions the test made. Undefined means the runner did not say. */
   assertions?: number;
+  /** Complete observed producer attempt sequence; absent means history is unknown. Never grades proof. */
+  retryHistory?: RetryAttempt[];
   /** Set to `lint` when the runner gave no count and `assertions` was filled in because lint found a real assertion in the source (static evidence, recorded in the ledger as `lint-upgraded`). */
   assertionsFrom?: 'lint';
   /** Set by lint: criterion ids this test claims but shares no key word with. Such a test cannot lift those criteria to E2. */
@@ -236,6 +239,46 @@ export interface RenderLedgerOptions {
   evidenceUrl?: string;
 }
 
+/** Reuse recorded per-test or legacy title-level assertion provenance in display surfaces only. */
+export function assertionOriginResolver(entry: LedgerEntry): (test: TestOutcome) => 'lint' | 'ambiguous' | 'unspecified' {
+  const explicitTitles = new Set(entry.tests.filter((t) => t.assertionsFrom === 'lint').map((t) => t.title));
+  const legacy = entry['lint-upgraded'];
+  const legacyTitles = new Set(Array.isArray(legacy) ? legacy : []);
+  const passingTitleCounts = new Map<string, number>();
+  for (const t of entry.tests) {
+    if (t.status === 'passed') passingTitleCounts.set(t.title, (passingTitleCounts.get(t.title) ?? 0) + 1);
+  }
+  return (t) => {
+    if (t.assertionsFrom === 'lint') return 'lint';
+    // Legacy title-only markers refer to passing outcomes, and cannot identify
+    // which of several passing outcomes of the same title supplied static evidence.
+    if (t.status !== 'passed' || explicitTitles.has(t.title) || !legacyTitles.has(t.title)) return 'unspecified';
+    return (passingTitleCounts.get(t.title) ?? 0) > 1 ? 'ambiguous' : 'lint';
+  };
+}
+
+/** Display only provenance the ledger records; older counts without a source remain unspecified. */
+export function assertionEvidenceLabels(entry: LedgerEntry): string[] {
+  if (entry.tests.length === 0 && entry.manual) {
+    return [`manual record (${entry.manual.signed ? 'signed' : 'unsigned'}; ${entry.manual.result})`];
+  }
+  let lint = 0, ambiguous = 0, count = 0, unknown = 0;
+  const origin = assertionOriginResolver(entry);
+  for (const t of entry.tests) {
+    const recorded = origin(t);
+    if (recorded === 'lint') lint++;
+    else if (recorded === 'ambiguous') ambiguous++;
+    else if (t.assertions !== undefined) count++;
+    else unknown++;
+  }
+  const labels: string[] = [];
+  if (lint) labels.push(`${lint} test(s): source lint (runner count unknown)`);
+  if (ambiguous) labels.push(`${ambiguous} test(s): legacy source-lint association ambiguous`);
+  if (count) labels.push(`${count} test(s): assertion count recorded (origin unspecified)`);
+  if (unknown) labels.push(`${unknown} test(s): assertion count unknown`);
+  return labels;
+}
+
 export function renderLedgerMarkdown(ledger: Ledger, options: RenderLedgerOptions = {}): string {
   const met = ledger.entries.filter((e) => e.verdict === 'met').length;
   const lines = [
@@ -254,6 +297,8 @@ export function renderLedgerMarkdown(ledger: Ledger, options: RenderLedgerOption
       if ((e.verdict === 'partial' || e.verdict === 'wrong-build' || (e.verdict === 'failed' && e.reason?.startsWith('withheld:'))) && e.reason) evidence = e.reason;
       if (e.verdict === 'insufficient' && e.gaps?.[0]) evidence = `needs E${e.required}: ${e.gaps.slice(0, Math.max(1, (e.required ?? 0) - (e.level ?? 0))).join('; then ')}`;
       if (e.verdict === 'flaky') evidence = `passed only on retry: ${e.tests.filter((t) => t.status === 'flaky').map((t) => t.title).join(', ')}`;
+      const provenance = assertionEvidenceLabels(e);
+      if (provenance.length) evidence = [evidence === '—' ? '' : evidence, ...provenance].filter(Boolean).join('; ');
       if (options.evidenceUrl && evidence !== '—') evidence = `[${safeCell(evidence)}](${options.evidenceUrl})`;
       else evidence = safeCell(evidence);
       const level = e.level === undefined || e.required === undefined ? '—' : formatLevel(e.level, e.required);
@@ -389,6 +434,7 @@ function check(value: unknown, problems: string[]): void {
     }
     strList(e.weak, `${where}.weak`);
     strList(e.gaps, `${where}.gaps`);
+    strList(e['lint-upgraded'], `${where}.lint-upgraded`);
     if (!Array.isArray(e.tests)) problems.push(`${where}.tests must be an array`);
     else if (e.tests.length > MAX_TESTS_PER_ENTRY) problems.push(`${where}.tests has ${e.tests.length} items; the limit is ${MAX_TESTS_PER_ENTRY}`);
     else
@@ -399,6 +445,7 @@ function check(value: unknown, problems: string[]): void {
         if (str(t.status, `${where}.tests[${j}].status`) && t.status === '') problems.push(`${where}.tests[${j}].status must not be empty`);
         optStr(t.evidence, `${where}.tests[${j}].evidence`);
         if (t.assertions !== undefined && !(typeof t.assertions === 'number' && Number.isInteger(t.assertions) && t.assertions >= 0)) problems.push(`${where}.tests[${j}].assertions must be a whole number`);
+        if (t.retryHistory !== undefined && !retryHistoryForStatus(t.retryHistory, t.status)) problems.push(`${where}.tests[${j}].retryHistory must be a bounded contiguous sequence of observed retry ordinals and statuses`);
       });
     if (e.quarantined !== undefined) {
       if (!Array.isArray(e.quarantined) || e.quarantined.length > MAX_LIST) problems.push(`${where}.quarantined must be an array`);
