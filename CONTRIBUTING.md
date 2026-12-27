@@ -8,8 +8,10 @@ request.
 
 1. Open an issue (or comment on one) so we agree on the approach.
 2. Fork the repository, create a branch, and make one focused change.
-3. Sign off your commits (`git commit -s`) and add the CLA phrase to your first PR.
-4. Open the PR and address any failing checks or review feedback.
+3. Sign off your commits (`git commit -s`), then open the PR.
+4. Complete [CLA Assistant](https://cla-assistant.io/okproof/okproof) when prompted,
+   satisfy the existing first-contribution comment check when requested, and
+   address failing checks or review feedback.
 5. The maintainer reviews and merges when the acceptance checklist below is met.
 
 ## Before you start
@@ -55,12 +57,15 @@ npm run smoke  # checks the published package layout
 Useful while working (run a focused compiled test while iterating, then run the full `npm test` before review):
 
 ```bash
+npm run test:fast                         # named non-release core subset, no retries
 npm run build
 node --test dist/test/cli-help.test.js       # an example focused test
 node dist/src/cli.js check                  # the CLI from your build
 node dist/src/cli.js lint --tests test/     # okproof lints its own tests
 npm run demo                                # the end-to-end demo (needs Chrome, Node 22)
 ```
+
+The fast subset is for local iteration only; it excludes browser, timing and large-stream suites. It does not replace `npm test`, coverage or required CI.
 
 Windows is supported and tested in CI. The repo uses LF line endings
 (`.gitattributes` enforces this), so you don't need to change any git setting.
@@ -84,15 +89,18 @@ Windows is supported and tested in CI. The repo uses LF line endings
 
 ## Commits and sign-off
 
-Every commit must carry a `Signed-off-by` line, which certifies the
+Every non-merge commit must carry a `Signed-off-by` trailer, which certifies the
 [Developer Certificate of Origin](https://developercertificate.org/):
 
 ```bash
 git commit -s -m "Fix JUnit names that contain >"
 ```
 
-You sign off **as yourself**, for work you wrote or have the right to submit. The
-`DCO` check fails the PR if any commit is missing the line. To repair your own commits,
+You sign off **as yourself**, for work you wrote or have the right to submit.
+This declaration is not a cryptographic commit signature (`git commit -S` is
+separate). The `DCO` check fails the PR if a non-merge commit has no matching
+author or committer sign-off in its Git trailer block; a matching line in the
+message body does not count. To repair your own commits,
 verify the PR target branch and commit range first. Sign only commits you can certify:
 
 ```bash
@@ -105,13 +113,24 @@ Use the email you are happy to have public, or your GitHub `noreply` address
 
 ## Contributor License Agreement
 
-Every contributor agrees to the [CLA](CLA.md) once. Comment on your first pull
-request, exactly:
+Review the [project-approved CLA](CLA.md). Open your pull request and follow
+the [CLA Assistant](https://cla-assistant.io/okproof/okproof) signing prompt
+using your own GitHub account. The app records electronic consent for the
+agreement and reports `license/cla`, a required status check on `main`.
+If the app asks you to sign again, review the current agreement first.
+
+The existing first-contribution comment check is separate and advisory.
+When it requests a signature, comment exactly:
 
 > I have read the okproof CLA and I agree to it.
 
-The CLA lets the project relicense or offer commercial terms later while you keep
-the copyright in your contribution. Pull requests without it can't be merged.
+After commenting, ask a maintainer to rerun the CLA check. No new commit
+is needed. The Actions summary links the matching comment where available;
+an exempt result has not verified a consent comment. A comment is an
+electronic expression of consent, not a cryptographic commit signature or
+the app's versioned agreement record. It does not replace `license/cla`.
+DCO commit sign-off also remains required and separate. Pull requests without
+the applicable CLA acceptance can't be merged.
 
 ## Acceptance checklist
 
@@ -124,7 +143,8 @@ repeats this list.
 - [ ] `npm test` passes locally (Chrome-dependent tests may skip on your machine).
 - [ ] `npm run smoke` passes if you touched `package.json`, the CLI entry points,
       or package exports.
-- [ ] Every commit is signed off, and the CLA phrase is on your first PR.
+- [ ] Every non-merge commit is signed off, `license/cla` is green, and the
+      existing first-contribution comment check is addressed when requested.
 - [ ] No new runtime dependency, no `RegExp` built from input, no secrets or
       tokens in code, tests or logs.
 - [ ] Update the README or `docs/` for user-visible changes. Add a fragment in
@@ -150,14 +170,15 @@ workflow job names and required status-check contexts in sync.
 | `test (macos-latest, 22)` | CI | Builds and tests on macOS |
 | `launchers` | CI | Builds the Rust, Docker and Python launchers |
 | `Analyze (javascript-typescript)` | CodeQL | Static security analysis |
-| `signoff` | DCO | Every commit has a `Signed-off-by` matching its author or committer |
+| `signoff` | DCO | Every non-merge commit has a Git `Signed-off-by` trailer matching its author or committer |
+| `license/cla` | CLA Assistant | Required on `main`; app reports agreement acceptance |
 | `review` | Dependency review | No vulnerable dependency (moderate or worse) and no denied licence ([docs/sbom-and-licences.md](docs/sbom-and-licences.md)) |
 | `action` | Action self-test | The GitHub Action proves its own fixture |
 
-The `cla` workflow is advisory because commenting does not re-trigger it.
-After commenting, ask a maintainer to rerun the CLA check. The
-[CLA agreement](#contributor-license-agreement) still applies. Other repository
-workflows run on their own triggers.
+The repository's separate `cla` workflow is advisory; a comment does not
+re-trigger it. After commenting, ask a maintainer to rerun the CLA check.
+The [CLA Assistant agreement](#contributor-license-agreement) and required
+`license/cla` status remain applicable. Other workflows run on their own triggers.
 
 If CodeQL reports an alert on your change, fix it in code first. If the code
 does exactly what it is meant to (for example, `sync` writing the issue checklist
@@ -198,10 +219,16 @@ add a criterion to `.okproof/` in your PR, tag your test `[okproof:<id>]`, and
 run `npx okproof lint --tests test/` to check that your tests really assert
 something related to the criterion.
 
+See the [evidence and agent contract checks](docs/maintainers/evidence-and-agent-contracts.md) for the offline acceptance corpus and packaged discovery regression.
+
 ## Maintainers
 
 okproof is maintained by [@hexrkp](https://github.com/hexrkp), through the [@okproof](https://github.com/okproof) account.
 Independent technical reviews from other people are welcome.
+
+## Contributors
+
+Thanks to [@devshivammm](https://github.com/devshivammm) for QA and product improvements, including [responsive proof reports](https://github.com/okproof/okproof/pull/346), [MCP evidence diagnostics](https://github.com/okproof/okproof/pull/412), and [native SARIF regression coverage](https://github.com/okproof/okproof/pull/416). See the [project contributors](https://github.com/okproof/okproof/graphs/contributors).
 
 ## Reviews and decisions
 

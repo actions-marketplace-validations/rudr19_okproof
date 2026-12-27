@@ -1,5 +1,7 @@
 # okproof documentation
 
+**Ship with evidence, not assumptions.**
+
 Every page in this folder, grouped by what you are trying to do. New here? Read the [README](../README.md), then
 [Proof files, tags, ledger and the merge gate](proof-files-and-gate.md).
 
@@ -7,6 +9,7 @@ Every page in this folder, grouped by what you are trying to do. New here? Read 
 
 - [Proof files, tags, ledger and the merge gate](proof-files-and-gate.md)
 - [Offline walkthrough: an acceptance-gated pull request](../examples/offline-walkthrough/README.md)
+- [Enterprise rollout walkthrough](https://github.com/okproof/okproof/tree/main/examples/enterprise-rollout): executable feature-flag service and acceptance-evidence scenarios
 - [Draft a proof file and test stubs from an issue](draft.md)
 - [Writing criteria that can be proven](criterion-quality.md)
 - [GitHub Action](github-action.md)
@@ -47,6 +50,26 @@ Every page in this folder, grouped by what you are trying to do. New here? Read 
 
 - [Roadmap](ROADMAP.md), [Architecture decision records](adr/README.md)
 - [Good first issues](good-first-issues.md), [Reviewers wanted](reviewers-wanted.md)
+
+## Project activity
+
+<!-- activity:start -->
+
+Verified historical reporting periods (UTC, inclusive).
+
+| Metric | Count | Reporting period (UTC) |
+| --- | ---: | --- |
+| GitHub clone events | 10,485 | 2026-12-12 to 2026-12-25 |
+| GitHub unique cloners (GitHub deduplication) | 849 | 2026-12-12 to 2026-12-25 |
+| npm package downloads | 1,101 | 2026-12-19 to 2026-12-25 |
+
+Sources: [GitHub Traffic](https://github.com/okproof/okproof/graphs/traffic) (repository push access required) · [npm downloads API](https://api.npmjs.org/downloads/point/2026-12-19:2026-12-25/okproof).
+
+These are activity counts, not unique people, installs, customers or adoption. Clone events and downloads can include automation and repeats. Reporting periods differ. This is a dated snapshot, not a live counter.
+
+<!-- activity:end -->
+
+Maintainers: if a newer aggregate cannot be verified, keep the last reviewed snapshot. Update only `site/activity-snapshot.json` with verified UTC totals, then run `node scripts/build-site.mjs --write-activity-doc` to synchronize this mirror. The site never fetches metrics at build time.
 
 ## Maintainers
 

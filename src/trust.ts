@@ -10,7 +10,7 @@ import { join, resolve } from 'node:path';
 import { parseIssueList, parseRequiredIssueList, proofNameProblems, requiredIssueProblems } from './gate.js';
 import { buildLedger, parseLedgerText, type Ledger, type TestOutcome } from './ledger.js';
 import { proofDirs, requireScalarValue } from './args.js';
-import { loadResults, parseResults, runIdentity, sha256Hex, splitResultsSpec, type LoadedResults, type RunIdentity } from './results-merge.js';
+import { MAX_RESULT_FILES, loadResults, parseResults, runIdentity, sha256Hex, splitResultsSpec, type LoadedResults, type RunIdentity } from './results-merge.js';
 import type { LintResult } from './lint.js';
 import { prepareOutcomes } from './prepare.js';
 import type { TagScope } from './tag-scope.js';
@@ -28,6 +28,8 @@ export interface LintRequest {
   strictRelevance?: boolean;
   /** Flag a test claiming more criteria than this. Default 3. */
   maxClaims?: number;
+  /** Confine the source scan to the repository root (explicit MCP opt-in). */
+  confinedScan?: boolean;
 }
 
 export { parseResults, sha256Hex };
@@ -48,6 +50,8 @@ export interface FromResultsOptions {
   strictAssertions?: boolean;
   lint?: LintRequest;
   report?: (line: string) => void;
+  /** Optional dedicated reporter for result-file diagnostics. */
+  reportResultsWarning?: (line: string) => void;
   /** Optional dedicated reporter for the existing incomplete-run warning. */
   reportIncomplete?: (line: string) => void;
   minLevel?: EvidenceLevel;
@@ -64,6 +68,8 @@ export interface FromResultsOptions {
   loaded?: LoadedResults;
   /** Called with the lint run, so a caller can point at file:line. */
   onLint?: (lint: LintResult) => void;
+  /** A gate that can turn a strict relevance failure into a blocking policy finding. Other callers still throw. */
+  onStrictRelevanceFailure?: (lint: LintResult) => void;
   /** Called with the outcomes after tag scope, lint and quarantine. */
   onOutcomes?: (outcomes: TestOutcome[]) => void;
   run?: RunIdentity;
@@ -78,10 +84,13 @@ export interface FromResultsOptions {
 export async function ledgersFromResults(dir: string, results: string | string[], opts: FromResultsOptions = {}): Promise<Ledger[]> {
   const proofDir = opts.cwd === undefined ? dir : resolve(opts.cwd, dir);
   const loaded = opts.loaded ?? (await loadResults(opts.literal ? (Array.isArray(results) ? results : [results]) : splitResultsSpec(Array.isArray(results) ? results : [results]), { format: opts.format, cwd: opts.cwd, literal: opts.literal }));
-  for (const w of loaded.warnings ?? []) opts.report?.(w);
+  for (const w of loaded.warnings ?? []) (opts.reportResultsWarning ?? opts.report)?.(w);
   const prepared = await prepareOutcomes(loaded.outcomes, { dir: proofDir, cwd: opts.cwd, tagScope: opts.tagScope, lint: opts.lint, allowQuarantined: opts.allowQuarantined, report: opts.report });
   if (prepared.lint) opts.onLint?.(prepared.lint);
-  if (!prepared.lintOk) throw new Error('okproof lint: a tagged test is possibly unrelated to its criterion, or claims too many criteria (--strict-relevance).');
+  if (!prepared.lintOk) {
+    if (prepared.lint && opts.onStrictRelevanceFailure) opts.onStrictRelevanceFailure(prepared.lint);
+    else throw new Error('okproof lint: a tagged test is possibly unrelated to its criterion, or claims too many criteria (--strict-relevance).');
+  }
   const outcomes = prepared.outcomes;
   opts.onOutcomes?.(outcomes);
   const results_sha256 = loaded.digest;
@@ -158,6 +167,8 @@ export interface GateArgs {
   dirs: string[];
   /** Results files or globs: every --results value. */
   results: string[];
+  /** Advisory expected count for one group with explicit native shard identities. */
+  expectedShards?: number;
   requireIssues: string[];
   allowEmpty: boolean;
   allowPreexisting: boolean;
@@ -243,6 +254,14 @@ export function parseGateArgs(list: string[]): GateArgs {
     else if (a.startsWith('--base=')) out.base = a.slice('--base='.length);
     else if (a === '--replays') out.replays = need(a, list[++i]);
     else if (a.startsWith('--replays=')) out.replays = a.slice('--replays='.length);
+    else if (a === '--expected-shards' || a.startsWith('--expected-shards=')) {
+      if (out.expectedShards !== undefined) throw new Error('--expected-shards may be specified only once.');
+      const value = a === '--expected-shards' ? requireScalarValue(a, list[++i], true) : a.slice('--expected-shards='.length);
+      if (!/^[1-9]\d{0,3}$/.test(value) || Number(value) > MAX_RESULT_FILES) {
+        throw new Error(`--expected-shards needs a whole number from 1 to ${MAX_RESULT_FILES}.`);
+      }
+      out.expectedShards = Number(value);
+    }
     else if (a === '--results') out.results.push(requireScalarValue(a, list[++i], true));
     else if (a.startsWith('--results=')) out.results.push(requireScalarValue('--results', a.slice('--results='.length), false));
     else if (a === '--dir') dirFlags.push(requireScalarValue(a, list[++i], true));
@@ -255,5 +274,6 @@ export function parseGateArgs(list: string[]): GateArgs {
   }
   out.dirs = proofDirs(dirFlags, positional);
   out.results = splitResultsSpec(out.results);
+  if (out.expectedShards !== undefined && !out.results.length) throw new Error('--expected-shards needs --results.');
   return out;
 }

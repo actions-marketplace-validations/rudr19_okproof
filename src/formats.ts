@@ -3,12 +3,17 @@
 // Each is read by converting it to a CTRF-shaped object, so the rest of okproof (parser, completeness check, ledger)
 // sees one shape. Sizes are capped by the caller (readResultsFile); every scan here is a single linear pass.
 import { readTag, skipDeclaration, MAX_RESULTS_BYTES } from './junit.js';
+import { createHash } from 'node:crypto';
+import type { ShardObservation } from './result-shards.js';
 
 export const EXTRA_FORMATS = ['trx', 'tap', 'cucumber', 'jest', 'allure', 'playwright-json'] as const;
 export type ExtraFormat = (typeof EXTRA_FORMATS)[number];
+/** Public result input formats. TestNG OTR is an explicit reader, not a CTRF converter. */
+export const RESULT_FORMATS = ['junit','ctrf',...EXTRA_FORMATS,'testng-otr','junit-otr','nunit','cucumber-messages','go-json','robot-json'] as const;
 
 export interface CtrfLike {
-  results: { tests: Array<{ name: string; status: string; duration?: number; filePath?: string; suite?: string; flaky?: boolean }>; summary?: { tests: number }; extra?: Record<string, unknown> };
+  playwrightShard?: ShardObservation;
+  results: { tests: Array<{ name: string; status: string; duration?: number; filePath?: string; suite?: string; flaky?: boolean; allureHistoryDigest?: string }>; summary?: { tests: number }; extra?: Record<string, unknown> };
 }
 
 const isObj = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -139,36 +144,154 @@ export function trxToCtrf(xml: string): CtrfLike {
 
 // ----------------------------------------------------------------------------- TAP
 
+type TapStatus = 'passed' | 'failed' | 'skipped';
+interface TapRow {
+  name: string;
+  status: TapStatus;
+  children?: TapFrame;
+}
+interface TapFrame {
+  indent: number;
+  rows: TapRow[];
+  planned?: number;
+  pending?: { name?: string; children?: TapFrame; unrecognized?: boolean };
+  incomplete?: boolean;
+}
+
+// Buffered TAP subtests close with the result at their parent's indentation. Treat that
+// result as a group summary, not a separately executed assertion. Only leaf tests are
+// evidence; the parent names are retained as suite metadata for explicit suite tag scope.
 export function tapToCtrf(text: string): CtrfLike {
   guard(text, 'TAP');
   const tests: CtrfLike['results']['tests'] = [];
-  let planned: number | undefined;
+  const tap14 = /^TAP version 14(?:\r?\n|$)/.test(text.trimStart());
+  const root: TapFrame = { indent: 0, rows: [] };
+  const stack = [root];
   let bailed = false;
+  let yamlIndent: number | undefined;
+  let yamlRow: TapRow | undefined;
+  let lastResult: { row: TapRow; indent: number } | undefined;
+  const finishChild = () => {
+    const child = stack.pop()!;
+    const parent = stack[stack.length - 1]!;
+    if (!parent.pending || parent.pending.children) {
+      parent.incomplete = true;
+      return;
+    }
+    if (child.pending) child.incomplete = true;
+    parent.pending.children = child;
+  };
   for (const raw of text.split(/\r?\n/)) {
-    // Indented lines belong to a subtest or a YAML diagnostic block; the parent line carries the result.
-    if (raw.startsWith(' ') || raw.startsWith('\t')) continue;
-    const line = raw.trimEnd();
+    const line = raw.trimStart().trimEnd();
+    const indent = raw.length - raw.trimStart().length;
+    // YAML diagnostics can contain text that looks like a test, plan, or subtest.
+    // Never treat them as executable test results.
+    if (yamlIndent !== undefined) {
+      if (indent === yamlIndent && line === '...') {
+        yamlIndent = undefined;
+        yamlRow = undefined;
+      } else if (indent === yamlIndent && yamlRow && !yamlRow.children && /^type:\s*(?:'suite'|"suite"|suite)\s*$/.test(line)) {
+        // Native node:test also emits an OK summary for an empty describe, with no
+        // nested plan at all. The producer's suite diagnostic can only withhold
+        // evidence, never promote diagnostic text to an executed test.
+        yamlRow.children = { indent: yamlIndent, rows: [], planned: 0 };
+      }
+      continue;
+    }
+    if (line === '---' && indent > 0) {
+      yamlIndent = indent;
+      yamlRow = lastResult && indent > lastResult.indent ? lastResult.row : undefined;
+      continue;
+    }
+    if (line === '') continue;
     const plan = /^1\.\.(\d+)/.exec(line);
-    if (plan) {
-      planned = Number(plan[1]);
-      continue;
+    const header = /^# Subtest(?::\s*(.*))?$/.exec(line);
+    const result = /^(not ok|ok)\b\s*(\d+)?\s*-?\s*(.*)$/.exec(line);
+    const bail = /^Bail out!/i.test(line);
+    if (!plan && !header && !result && !bail) continue;
+    while (stack.length > 1 && indent < stack[stack.length - 1]!.indent) finishChild();
+    let frame = stack[stack.length - 1]!;
+    if (indent > frame.indent) {
+      // TAP14 explicitly permits bare subtests at four-space multiples, including
+      // a deeper bare subtest as the first line. Older TAP needs a subtest header.
+      const bare = tap14 && (indent - frame.indent) % 4 === 0 && /^ +$/.test(raw.slice(0, indent));
+      const levels = bare ? (indent - frame.indent) / 4 : 1;
+      if ((!bare && (tap14 || frame.pending?.name === undefined)) || frame.pending?.children || frame.pending?.unrecognized || stack.length + levels > 64 || indent > 256) {
+        frame.pending = { ...frame.pending, unrecognized: true };
+        bailed = true;
+        continue;
+      }
+      for (let i = 0; i < levels; i++) {
+        frame.pending ??= {};
+        const child: TapFrame = { indent: bare ? frame.indent + 4 : indent, rows: [] };
+        stack.push(child);
+        frame = child;
+      }
     }
-    if (/^Bail out!/i.test(line)) {
+    if (bail) {
       bailed = true;
+      frame.incomplete = true;
       continue;
     }
-    const m = /^(not ok|ok)\b\s*(\d+)?\s*-?\s*(.*)$/.exec(line);
-    if (!m) continue;
-    let desc = m[3] ?? '';
-    // A SKIP/TODO directive follows a "#" at the start of the description or after whitespace ("ok 3 # SKIP x" has no
-    // description at all). Missing it would count a skipped test, and any tag after the directive, as passed.
-    // TAP::Parser reads any word starting with SKIP as the directive ("# SKIPPED: reason"), so that spelling skips too.
+    if (header) {
+      if (frame.pending?.children || frame.pending?.unrecognized) frame.incomplete = true;
+      frame.pending = { name: (header[1] ?? '').trim() };
+      continue;
+    }
+    if (plan) {
+      frame.planned = Number(plan[1]);
+      continue;
+    }
+    if (!result) continue;
+    let desc = result[3] ?? '';
+    // SKIP/TODO directives are not part of the reported title or an executed assertion.
+    // TAP::Parser recognizes words starting with SKIP, including SKIPPED.
     const dm = /(?:^|\s)#\s*((?:skip\w*|todo)\b.*)$/i.exec(desc);
-    const skipped = dm !== null;
     if (dm) desc = desc.slice(0, dm.index);
-    tests.push({ name: desc.trim() || `test ${m[2] ?? tests.length + 1}`, status: skipped ? 'skipped' : m[1] === 'ok' ? 'passed' : 'failed' });
+    const name = desc.trim() || `test ${result[2] ?? frame.rows.length + 1}`;
+    let status: TapStatus = dm !== null ? 'skipped' : result[1] === 'ok' ? 'passed' : 'failed';
+    const pending = frame.pending;
+    if (pending?.unrecognized || (pending?.children && pending.name !== undefined && pending.name !== desc.trim())) {
+      status = status === 'failed' ? 'failed' : 'skipped';
+      frame.incomplete = true;
+    }
+    const row: TapRow = { name, status, ...(pending?.children ? { children: pending.children } : {}) };
+    frame.rows.push(row);
+    lastResult = { row, indent };
+    delete frame.pending;
   }
-  return { results: { tests, summary: { tests: planned ?? tests.length }, ...(bailed ? { extra: { aborted: true } } : {}) } };
+  if (yamlIndent !== undefined || stack.length > 1 || root.pending?.children || root.pending?.unrecognized) bailed = true;
+
+  let expandedLength = 0;
+  const emit = (name: string, suite: string, status: TapStatus) => {
+    expandedLength += suite.length + name.length;
+    if (expandedLength > MAX_RESULTS_BYTES) throw new Error('TAP nested suite expansion exceeds the results size limit.');
+    tests.push({ name, status, ...(suite !== '' ? { suite } : {}) });
+  };
+  const flatten = (frame: TapFrame, suite: string, forced?: TapStatus) => {
+    // A nested block with no plan, missing rows or unclosed child cannot grant evidence.
+    // Preserve root's historical missing-plan/plan discrepancy treatment (a run warning).
+    const incomplete = frame !== root && (frame.incomplete || frame.planned === undefined || frame.planned !== frame.rows.length);
+    if (incomplete) bailed = true;
+    for (const row of frame.rows) {
+      const status = row.status === 'failed' || forced === 'failed' ? 'failed' : row.status === 'skipped' || forced === 'skipped' || incomplete ? 'skipped' : 'passed';
+      if (row.children) {
+        // A failed group's children explain its result only if a child actually failed.
+        // Otherwise an unexplained failure (e.g. a suite hook) cannot credit its leaves.
+        const childFailure = row.children.rows.some((child) => child.status === 'failed');
+        const childForced = forced === 'failed' || (status === 'failed' && !childFailure) ? 'failed' : status === 'skipped' ? 'skipped' : undefined;
+        const childSuite = suite === '' ? row.name : suite + ' > ' + row.name;
+        if (row.children.rows.length === 0) {
+          // A nonpassing group marker preserves empty/failing suite information for
+          // explicit suite tag scope without presenting the summary as a leaf test.
+          emit('TAP group reported no leaf tests', childSuite, status === 'failed' ? 'failed' : 'skipped');
+        } else flatten(row.children, childSuite, childForced);
+      } else emit(row.name, suite, status);
+    }
+  };
+  flatten(root, '');
+  const countDifference = root.planned === undefined ? 0 : root.planned - root.rows.length;
+  return { results: { tests, summary: { tests: Math.max(0, tests.length + countDifference) }, ...(bailed || root.incomplete ? { extra: { aborted: true } } : {}) } };
 }
 
 // ----------------------------------------------------------------------------- Cucumber JSON
@@ -285,9 +408,13 @@ export function allureToCtrf(text: string): CtrfLike {
     const status = ALLURE_STATUS[String(r.status).toLowerCase()] ?? 'other';
     const flaky = status === 'passed' && isObj(r.statusDetails) && r.statusDetails.flaky === true;
     const duration = typeof r.start === 'number' && typeof r.stop === 'number' && r.stop >= r.start ? r.stop - r.start : undefined;
+    // Preserve only a bounded opaque native identity; never serialize the runner's raw parameters or historyId.
+    const history = typeof r.historyId === 'string' && /^[A-Za-z0-9_-]{1,256}$/.test(r.historyId)
+      ? createHash('sha256').update(r.historyId).digest('hex') : undefined;
     tests.push({
       name: [name, ...tags].join(' '),
       status,
+      ...(history !== undefined ? { allureHistoryDigest: history } : {}),
       ...(duration !== undefined ? { duration } : {}),
       ...(suite ? { suite } : {}),
       ...(flaky ? { flaky: true } : {}),
@@ -310,9 +437,10 @@ export const RESULTS_ADAPTERS: Readonly<Record<ExtraFormat, (text: string) => Ct
 };
 
 /** Converts `text` to a CTRF-shaped object when it is one of the extra formats (named, or recognised); undefined otherwise. */
-export function convertExtraFormat(text: string, file: string, format?: string): CtrfLike | undefined {
+export function convertExtraFormat(text: string, file: string, format?: string, inspectShard = false): CtrfLike | undefined {
   const kind = (format !== undefined && (EXTRA_FORMATS as readonly string[]).includes(format) ? (format as ExtraFormat) : undefined) ?? (format === undefined ? sniffExtraFormat(text, file) : undefined);
-  return kind === undefined ? undefined : RESULTS_ADAPTERS[kind](text);
+  return kind === 'playwright-json' && inspectShard ? playwrightJsonToCtrf(text, true) :
+    kind === undefined ? undefined : RESULTS_ADAPTERS[kind](text);
 }
 
 // ----------------------------------------------------------------------------- Playwright JSON (`--reporter=json`)
@@ -326,7 +454,7 @@ const MAX_PW_DEPTH = 64;
  * passed: a test.fail() that failed is "expected" to Playwright but proves nothing, so it is never credited. A pass
  * after a failed attempt (status "flaky", or a passing result with retry > 0) is flaky.
  */
-export function playwrightJsonToCtrf(text: string): CtrfLike {
+export function playwrightJsonToCtrf(text: string, inspectShard = false): CtrfLike {
   guard(text, 'Playwright JSON');
   const doc: unknown = JSON.parse(text);
   if (!isObj(doc) || !Array.isArray(doc.suites)) throw new Error('Not a Playwright JSON report: expected a top-level suites array.');
@@ -370,5 +498,10 @@ export function playwrightJsonToCtrf(text: string): CtrfLike {
     for (const child of Array.isArray(suite.suites) ? suite.suites : []) walk(child, here, depth + 1, file);
   };
   for (const s of doc.suites) walk(s, [], 0);
-  return { results: { tests, summary: { tests: tests.length } } };
+  const shard = inspectShard && isObj(doc.config) ? doc.config.shard : undefined;
+  const playwrightShard: ShardObservation = shard == null ? undefined :
+    isObj(shard) && typeof shard.current === 'number' && Number.isSafeInteger(shard.current) && shard.current > 0 &&
+    typeof shard.total === 'number' && Number.isSafeInteger(shard.total) && shard.total >= shard.current
+      ? { current: shard.current, total: shard.total } : 'invalid';
+  return { results: { tests, summary: { tests: tests.length } }, ...(playwrightShard === undefined ? {} : { playwrightShard }) };
 }

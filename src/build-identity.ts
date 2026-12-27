@@ -15,6 +15,7 @@
 //
 // This module also folds a run assessment (build identity, completeness) into
 // ledger entries: wrong-build for every criterion, partial for criteria with no evidence.
+import { alternateCiClaim } from './ci.js';
 import { assessCompleteness, inspectResults, resolveBaseline, type Completeness, type ResultsMeta } from './results-meta.js';
 import { readVerifyFile } from './verify/ledger.js';
 
@@ -95,7 +96,7 @@ export function recordedIdentity(meta: ResultsMeta | undefined, env: Record<stri
   // pull request head against GitHub's own record of the run it took the results from. It ranks below the results file's own
   // commit and above GITHUB_SHA, which on a workflow_run job is the default branch's commit, not the tested one.
   const given = (env.OKPROOF_RECORDED_COMMIT ?? '').trim().toLowerCase();
-  const envSha = isHex(given) ? given : (env.GITHUB_SHA ?? '').trim();
+  const envSha = isHex(given) ? given : (alternateCiClaim(env) ? '' : (env.GITHUB_SHA ?? '').trim());
   const commit = meta?.commit ?? (envSha !== '' ? envSha : undefined);
   const source = meta?.commit ? 'results' : envSha !== '' ? 'env' : 'none';
   return { ...(commit ? { commit } : {}), ...(meta?.url ? { url: meta.url } : {}), source };
@@ -135,8 +136,13 @@ export async function assessMeta(meta: ResultsMeta | undefined, env: Record<stri
   const out: RunAssessment = {};
   const build = checkBuild(resolveExpectation(env), recordedIdentity(meta, env));
   if (build) out.build = build;
-  const baseline = await resolveBaseline(env.OKPROOF_BASELINE);
+  const format=meta?.format;
+  const otr=format==='testng-otr'||format==='junit-otr';
+  const native = otr ? format : (format==='nunit'||format==='cucumber-messages') ? format : undefined;
+  const baseline = await resolveBaseline(env.OKPROOF_BASELINE, format === 'go-json' || format === 'robot-json' ? format : native);
   const partial = assessCompleteness(meta, baseline);
+  if(otr && partial.partial) throw new Error((format==='junit-otr'?'JUnit Platform OTR':'TestNG OTR')+': incomplete experimental report. '+partial.reasons.join(' '));
+  if(native && !otr && partial.partial) throw new Error(native + ': incomplete native report. ' + partial.reasons.join(' '));
   if (partial.partial) out.partial = partial;
   return out;
 }
@@ -155,14 +161,28 @@ export async function assessMetas(metas: ResultsMeta[], env: Record<string, stri
     if (build) out.build = build;
   }
   const declared = metas.every((m) => m.declared !== undefined) ? metas.reduce((n, m) => n + (m.declared ?? 0), 0) : undefined;
+  // Preserve the aggregate count policy, but compare each declaration with the
+  // observed rows it actually owns, not unrelated direct testcases.
+  const declaredScopeTestcases = declared !== undefined && metas.some((m) => m.declaredScopeTestcases !== undefined)
+    ? metas.reduce((n, m) => n + (m.declaredScopeTestcases ?? m.testcases), 0) : undefined;
   const merged: ResultsMeta = {
     format: metas[0]!.format,
     testcases: metas.reduce((n, m) => n + m.testcases, 0),
     ...(declared !== undefined ? { declared } : {}),
+    ...(declaredScopeTestcases !== undefined ? { declaredScopeTestcases } : {}),
     truncated: metas.flatMap((m) => m.truncated),
     ...(metas.find((m) => m.openCase !== undefined)?.openCase !== undefined ? { openCase: metas.find((m) => m.openCase !== undefined)!.openCase } : {}),
   };
   const partial = assessCompleteness(merged, await resolveBaseline(env.OKPROOF_BASELINE));
+  // Do not let opposing count errors cancel each other when suite ownership
+  // applies. Keep the existing aggregate and unknown-shard policies otherwise.
+  if (declaredScopeTestcases !== undefined && declared === declaredScopeTestcases) {
+    const mismatched = metas.filter(m => m.declared !== (m.declaredScopeTestcases ?? m.testcases)).length;
+    if (mismatched > 0) {
+      partial.partial = true;
+      partial.reasons.push(`${mismatched} reports disagree with their own declared test counts despite matching merged totals`);
+    }
+  }
   if (partial.partial) out.partial = partial;
   return out;
 }

@@ -1,6 +1,8 @@
 # Differential proof and revert check
 
-Part of the okproof reference; the [README](../README.md) has the short version and the full list of pages.
+Compare tagged tests on base and head, or revert changes to check whether tests detect the work being removed.
+
+[Reference index](README.md).
 
 ## Differential proof (zero tokens)
 
@@ -67,7 +69,9 @@ repository's `node_modules` is linked into each worktree, so install
 dependencies first. Only committed code at HEAD is tested.
 
 In the GitHub Action, set `differential: on` and `test-command` (and check out
-with `fetch-depth: 0`, so the base branch and merge base exist):
+with `fetch-depth: 0`, so the base branch and merge base exist). Both worktrees must
+write to the same single literal file path; a results list or glob is not supported
+with differential proof and is rejected before the worktree runs:
 
 ```yaml
       - uses: actions/checkout@v4
@@ -103,7 +107,7 @@ the change. Each covered criterion lists the files that cover it. Missing or une
 `--max-runs <n>` (default 20) caps the per-file runs; with more files, they are
 grouped by directory. `--issue <n>` limits it to one proof file. The result is
 `.okproof/revert-<issue>.json`. The gate treats `uncovered` as not met, unless
-you pass `--allow-uncovered` to `okproof revert-check` or `okproof gate`. An inconclusive result blocks the check and supplies no E3 evidence; the allowance does not convert missing evidence into coverage. Version 2 receipts record observed tagged failures, matching passing identities, and unobserved criteria separately. A truncated, aborted or count-mismatched report cannot supply revert coverage. The receipt must include the current proof criteria and all changed-source groups when a criterion passed at HEAD. The exported `RevertFile` is now version 2 and `RevertStatus` includes `inconclusive`. Re-run older revert receipts with the updated command and gate: they cannot distinguish an observed failure from a missing test.
+you pass `--allow-uncovered` to `okproof revert-check` or `okproof gate`. An inconclusive result blocks the check and supplies no E3 evidence; the allowance does not convert missing evidence into coverage. Version 2 receipts record observed tagged failures, matching passing identities, and unobserved criteria separately. A truncated, aborted or count-mismatched report cannot supply revert coverage. The reader checks the current proof criteria; when a criterion passed at HEAD, it requires the union of run file paths to equal the recorded changed-source files, not the original run grouping. The exported `RevertFile` is now version 2 and `RevertStatus` includes `inconclusive`. Re-run older revert receipts with the updated command and gate: they cannot distinguish an observed failure from a missing test.
 
 Limitations: both checks only see what your tests report. A missing base report in differential mode can look like proof by change; inspect it. In revert mode, when the run breaks before tagged tests execute, the missing evidence is inconclusive rather than coverage. They need a deterministic test suite, a checkout with history
 (`fetch-depth: 0`), and a test command that works in a fresh checkout apart from

@@ -1,8 +1,8 @@
 # JSON output
 
-`okproof check`, `gate`, `lint`, `explain`, `suggest`, `matrix` and `doctor` print one JSON document on stdout with `--json` when evaluation completes, including findings or read problems that exit 1. Failures that prevent evaluation from completing can exit 2 with stderr and no document. Diagnostics may also appear on stderr. Every document has `"schemaVersion": 1` and `"command"`. Within a schema version fields are only added, never renamed or removed.
+With command-first syntax (for example, `okproof check --json`), completed evaluations print one JSON document on stdout, even with exit 1 findings. For `check`, `gate` and `explain`, structured usage, read and execution error paths emit `{schemaVersion, command, ok: false, error: {code, message}}` on exit 2. Not every exit 2 has a JSON document: `check --json` stops with stderr only if a proof file is skipped (for example, a symlink, non-regular file or oversized file). Other commands may also emit only stderr. Every document has `"schemaVersion": 1` and `"command"`. Fields are additive within a version.
 
-Check the CLI exit code separately and read stdout through EOF before parsing JSON.
+Check the CLI exit code separately, read stdout through EOF, and parse JSON only when stdout contains a document. Empty stdout on exit 2 is an error, not a successful evaluation.
 
 ## check
 
@@ -16,7 +16,7 @@ Check the CLI exit code separately and read stdout through EOF before parsing JS
 
 The `warnings` array includes an already-detected incomplete results warning (for example, fewer testcases than an explicit baseline); the same warning remains on stderr. It is advisory when every criterion still has qualifying evidence. An ordinary passing gate does not attest that every expected shard arrived.
 
-`ledgers` (only with `--results`): `[{ issue, title, proven, criteria: [{ id, text, verdict, level?, required?, tests }] }]`. `verdict` is one of the eight verdicts: `met`, `failed`, `flaky`, `unproven`, `untested`, `insufficient`, `partial` (the results file lost tests, see `--baseline`) and `wrong-build` (the tests ran against a different commit or URL than expected). The ledger files okproof writes (`ledger-<issue>.json`) carry `"schemaVersion": 1`; a ledger without the field (older okproof) is accepted, any other value is refused ("upgrade okproof"). Every ledger read from disk is validated first: an invalid one (wrong shape, unknown verdict, level outside 0 to 4, or `proven` disagreeing with its entries) is a gate problem naming the file, never a pass. With several proof folders, top-level `problems` are prefixed with `[dir]`. Exit code: 0 ok, 1 not proven, 2 usage or read error (no document).
+`ledgers` (only with `--results`): `[{ issue, title, proven, criteria: [{ id, text, verdict, level?, required?, tests }] }]`. `verdict` is one of the eight verdicts: `met`, `failed`, `flaky`, `unproven`, `untested`, `insufficient`, `partial` (the results file lost tests, see `--baseline`) and `wrong-build` (the tests ran against a different commit or URL than expected). The ledger files okproof writes (`ledger-<issue>.json`) carry `"schemaVersion": 1`; a ledger without the field (older okproof) is accepted, any other value is refused ("upgrade okproof"). Every ledger read from disk is validated first: an invalid one (wrong shape, unknown verdict, level outside 0 to 4, or `proven` disagreeing with its entries) is a gate problem naming the file, never a pass. With several proof folders, top-level `problems` are prefixed with `[dir]`. Exit code: 0 ok, 1 not proven, 2 usage or read error (JSON error).
 
 ## lint
 
@@ -87,3 +87,13 @@ directory separator or `/.` unverified. It does not run the configured program.
 proof file, and the claiming test (known with `--lint`) as a related location. The fingerprint
 `okproof/criterionId` is the criterion id (for example `7.2`). The Action's opt-in `sarif-file` input passes the flag; upload the
 file with `github/codeql-action/upload-sarif` in your own step (it needs `security-events: write`).
+
+With `--lint --strict-relevance`, unrelated and over-claiming tagged tests are gate failures (exit 1), not
+result-read errors. JSON includes blocking problems and optional per-directory `relevanceFindings` (`id`,
+`rule`, `file`, `line`) without changing actual evidence verdicts. SARIF adds
+`okproof/strict-relevance-unrelated` and `okproof/strict-relevance-overclaim` results at the tagged test,
+and check runs include failure annotations.
+
+The composite Action still fails on strict relevance. With its gate enabled, it continues past that specific
+ingest failure to produce fresh gate diagnostics; infrastructure errors stop immediately. The `proven` output
+is computed after the configured gate, so a guard failure cannot be overridden by a met ledger.

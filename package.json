@@ -1,6 +1,6 @@
 {
   "name": "okproof",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "mcpName": "io.github.okproof/okproof",
   "description": "Prove agent-written pull requests against their acceptance criteria. Works with Playwright Test or any runner that writes JUnit XML.",
   "license": "Apache-2.0",
@@ -31,6 +31,7 @@
   "scripts": {
     "build": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p .",
     "test": "npm run build && node scripts/test.mjs",
+    "test:fast": "npm run build && node scripts/test.mjs --fast",
     "test:coverage": "npm run build && node scripts/test.mjs --coverage",
     "check": "node scripts/dist-fresh.mjs && node dist/src/cli.js check",
     "demo": "npm run build && node examples/demo/run-demo.mjs",
@@ -39,9 +40,9 @@
     "prepublishOnly": "npm test"
   },
   "devDependencies": {
-    "@types/node": "26.6.11",
+    "@types/node": "26.6.12",
     "fast-check": "4.11.0",
-    "typescript": "7.0.2"
+    "typescript": "7.1.2"
   },
   "engines": {
     "node": ">=20"

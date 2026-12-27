@@ -7,17 +7,39 @@
 
 # okproof
 
-**A green build can still miss a requirement.**
+**Ship with evidence, not assumptions.**
 
-okproof links acceptance criteria to test results. It shows what passed, what failed, and what was never tested.
+A green build can still miss a requirement.
+
+okproof is an open-source acceptance-evidence layer for AI-agent-generated software. It links acceptance criteria to recorded test results, showing what passed, what failed, and what was never tested.
 
 [![npm](https://img.shields.io/npm/v/okproof.svg)](https://www.npmjs.com/package/okproof)
 [![CI](https://github.com/okproof/okproof/actions/workflows/ci.yml/badge.svg)](https://github.com/okproof/okproof/actions/workflows/ci.yml)
 [![License](https://img.shields.io/github/license/okproof/okproof.svg)](LICENSE)
 
-[Quick start](#quick-start) · [Test runners](#bring-your-own-tests) · [CI](#in-ci) · [Agents](#use-with-coding-agents) · [Docs](#documentation)
+[Enterprise demo](#enterprise-rollout) · [Quick start](#quick-start) · [Test runners](#bring-your-own-tests) · [CI](#in-ci) · [Agents](#use-with-coding-agents) · [Docs](#documentation)
 
 <a name="see-it-in-action"></a>
+<a name="enterprise-rollout"></a>
+
+## Enterprise rollout: see the acceptance gap
+
+A fictional multi-tenant feature-flag service exercises tenant authorization, deterministic allocation, idempotency, competing revisions, emergency kill and ordered audit history. The same six acceptance criteria are checked against real native JUnit results on the published **okproof 0.6.2**.
+
+[![Enterprise rollout recorded results: omitted check, runner exit 0 and gate exit 1; corrected checks, both exit 0; regression, both exit 1. A separate strict assertions control blocks with gate exit 1.](docs/assets/enterprise-rollout-poster.png)](docs/assets/enterprise-rollout-demo.mp4)
+
+**[Watch the 30-second recorded walkthrough (1080p MP4)](docs/assets/enterprise-rollout-demo.mp4)** · [Run the enterprise example and read the transcript](examples/enterprise-rollout/README.md)
+
+| Observed run | Native runner | Acceptance gate |
+| --- | --- | --- |
+| Emergency-kill check omitted | 5/5 passed, exit 0 | 5/6 met, exit 1 |
+| Missing check restored | 6/6 passed, exit 0 | 6/6 met, exit 0 |
+| Emergency-kill latch deliberately removed | 5/6 passed, exit 1 | 5/6 met, exit 1 |
+| Strict assertions control | 6/6 passed, exit 0 | 0/6 met, exit 1 |
+
+The first three runs use compatibility mode; the native JUnit reporter does not provide assertion counts. The separate strict run therefore blocks, rather than pretending the counts are known. These local runs do not compare criteria against a base branch and do not prove deployment or all possible behaviors. The video is a silent editorial replay of captured commands and output excerpts; the linked example includes the full record and reproduction steps.
+
+### A smaller first example
 
 ![Five requirements checked by okproof: three met, one failed and one untested](docs/assets/demo.svg)
 
@@ -42,7 +64,7 @@ Use Node.js 22+ for this example. No browser or API key needed.
 mkdir okproof-first-proof
 cd okproof-first-proof
 npm init -y
-npm i -D okproof@0.6.1
+npm i -D okproof@0.6.2
 npx okproof init --issue 142 --title "Toy palette" --runner junit
 ```
 
@@ -126,7 +148,7 @@ Run `okproof mcp` through a compatible client's stdio configuration:
   "mcpServers": {
     "okproof": {
       "command": "npx",
-      "args": ["-y", "okproof@0.6.1", "mcp"]
+      "args": ["-y", "okproof@0.6.2", "mcp"]
     }
   }
 }
@@ -148,12 +170,12 @@ This repo checks work against acceptance criteria in `.okproof/<issue>.md`.
 1. Read `.okproof/<issue>.md` before you start. Each criterion has an id such as `142.1`.
 2. Tag every test that covers a criterion with `[okproof:<id>]` in its title, for example
    `test('member changes the theme [okproof:142.1]', ...)`.
-3. Run the tests to a fresh JUnit XML or CTRF JSON report, then `npx okproof@0.6.1 gate --results <results>`.
+3. Run the tests to a fresh JUnit XML or CTRF JSON report, then `npx okproof@0.6.2 gate --results <results>`.
    For read-only MCP status, call `okproof_status` with `{"results": "results.xml"}` (replace the path with one current report).
    Add `"json": true` if the installed tool schema offers `json`; otherwise read the text response.
    Re-run the tests and evaluate the new report after each fix; keep working until the current gate reports proven.
    Keep the project's strict assertion and other evidence settings; local status is not CI approval.
-   Use `npx okproof@0.6.1 ingest <results>` only when you need a persisted ledger for a local HTML report, the Claude Code Stop hook, or another ledger-dependent workflow.
+   Use `npx okproof@0.6.2 ingest <results>` only when you need a persisted ledger for a local HTML report, the Claude Code Stop hook, or another ledger-dependent workflow.
 4. Never edit or remove existing criteria without telling the user exactly what you changed and why.
 5. Add a real assertion to every tagged test. Untested, flaky and assertion-less tests never count.
 ```
@@ -175,6 +197,6 @@ This repo checks work against acceptance criteria in `.okproof/<issue>.md`.
 
 ---
 
-Examples use published npm **0.6.1**. The core CLI/MCP requires Node 20+; the browser verifier requires Node 22+. No runtime dependencies. `main` can contain unreleased features, and minor versions may break APIs before 1.0. See [releases](https://github.com/okproof/okproof/releases).
+Examples use npm **0.6.2**. CLI/MCP: Node 20+; browser verifier: Node 22+. No runtime dependencies. `main` may contain unreleased features; minor versions may break APIs before 1.0. See [releases](https://github.com/okproof/okproof/releases).
 
-[Contribute](CONTRIBUTING.md) · [Security](SECURITY.md) · [Apache-2.0](LICENSE) · [Changelog](CHANGELOG.md)
+[Contribute](CONTRIBUTING.md) · [Credits](CONTRIBUTING.md#contributors) · [Security](SECURITY.md) · [Apache-2.0](LICENSE) · [Changelog](CHANGELOG.md) · [Project activity](docs/README.md#project-activity)
